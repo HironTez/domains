@@ -1,7 +1,7 @@
-# make test | lint | zipapp
+# make test | acceptance | lint | zipapp
 PYTHON ?= python3
 
-.PHONY: test lint zipapp clean
+.PHONY: test acceptance lint zipapp clean
 
 lint:
 	$(PYTHON) -m compileall -q src
@@ -9,7 +9,11 @@ lint:
 	bash -n src/domains/assets/completion.bash
 
 test: lint
-	PYTHONPATH=src $(PYTHON) -m unittest discover -s tests/unit -t .
+	PYTHONPATH=src $(PYTHON) -m unittest discover -s tests/unit
+
+# End to end with rootless Podman (builds an image; a few minutes).
+acceptance:
+	sh tests/acceptance/run.sh
 
 # One file: dist/domains.pyz (python3 dist/domains.pyz domain ...), manual included.
 zipapp:
