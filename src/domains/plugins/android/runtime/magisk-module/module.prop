@@ -1,0 +1,6 @@
+id=domains
+name=Domains runtime
+version=1
+versionCode=1
+author=local
+description=Starts the domain services runtime (/data/domains) at boot.

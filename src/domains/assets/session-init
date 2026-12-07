@@ -1,0 +1,41 @@
+#!/bin/bash
+# Entry point of every domain session container (PID 1 is --init's catatonit).
+# Tools that read the home directory from /etc/passwd instead of $HOME (Java/Gradle,
+# ssh) must also use the session's home, or their caches vanish with the container.
+sed -i "s#^root:\([^:]*\):0:0:\([^:]*\):[^:]*:#root:\1:0:0:\2:$HOME:#" /etc/passwd
+if [ "${DOMAIN_INNER_CLEAN:-0}" = 1 ] && command -v podman >/dev/null; then
+    # Inner containers of an earlier session died with it; drop their records.
+    podman rm -af -t 0 >/dev/null 2>&1
+    podman network prune -f >/dev/null 2>&1
+fi
+if [ -n "${DOMAIN_FORWARDED_PORTS:-}" ] && command -v nft >/dev/null; then
+    # pasta forwards these ports to this machine's loopback on 127.0.0.1 and ::1 alike, but the machine's
+    # services listen on IPv4 only: a connection to ::1 was accepted and then reset, and clients
+    # that try ::1 first for `localhost` (curl, browsers) failed instead of falling back. Refused
+    # right away, they move on to 127.0.0.1. The hosts file makes `localhost` IPv4 for everything else.
+    nft -f - 2>/dev/null <<NFT || echo "domain-session-init: localhost:<port> may fail for these ports, use 127.0.0.1: $DOMAIN_FORWARDED_PORTS" >&2
+table ip6 domain_forwarded {
+    chain output {
+        type filter hook output priority filter; policy accept;
+        ip6 daddr ::1 tcp dport { ${DOMAIN_FORWARDED_PORTS// /, } } reject with tcp reset
+    }
+}
+NFT
+fi
+case "$DOMAIN_SESSION" in
+    project) label="$DOMAIN/$DOMAIN_PROJECT${DOMAIN_WRITABLE_PROJECTS:+ +${DOMAIN_WRITABLE_PROJECTS// /,+}}" color=32 ;;
+    admin)   label="$DOMAIN ADMIN" color=31 ;;
+    *)       label="$DOMAIN" color=36 ;;
+esac
+cat > /tmp/domain-bashrc <<RC
+[ -f /etc/bashrc ] && . /etc/bashrc
+[ -f "\$HOME/.bashrc" ] && . "\$HOME/.bashrc"
+PS1='\[\e[1;${color}m\][${label}]\[\e[0m\] \w \\$ '
+RC
+if [ "$DOMAIN_SESSION" = admin ] && [ $# -eq 0 ]; then
+    printf '\e[1;31mADMIN session: read-write access to every project in %s.\e[0m\n' "$DOMAIN"
+fi
+if [ $# -gt 0 ]; then
+    exec "$@"
+fi
+exec bash --rcfile /tmp/domain-bashrc -i

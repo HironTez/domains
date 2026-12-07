@@ -1,0 +1,73 @@
+#!/usr/bin/python3 -I
+"""device: the devices of this domain, as far as the domain may use them.
+
+  device [NAME] help            what NAME supports
+  device [NAME] COMMAND ARGS... run COMMAND on NAME (NAME may be left out if there is one device)
+
+Requests go to the broker on the main machine (/d/devices/NAME/broker.sock), which checks them
+against this domain's allocation. There is no direct access (e.g. adb) to the device here.
+"""
+import json
+import os
+import socket
+import struct
+import sys
+
+ROOT = '/d/devices'
+
+
+def fail(message, code=2):
+    sys.stderr.write(f'device: {message}\n')
+    sys.exit(code)
+
+
+def main(argv):
+    names = sorted(os.listdir(ROOT)) if os.path.isdir(ROOT) else []
+    if not names:
+        fail('this session has no devices')
+    if argv and argv[0] in names:
+        name, argv = argv[0], argv[1:]
+    elif len(names) == 1:
+        name = names[0]
+    else:
+        if not argv or argv[0] in ('-h', '--help'):
+            sys.stdout.write(__doc__ + '\ndevices: ' + ', '.join(names) + '\n')
+            return 0
+        fail(f'several devices ({", ".join(names)}): name one first')
+    if argv and argv[0] in ('-h', '--help'):
+        argv = ['help']
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.connect(f'{ROOT}/{name}/broker.sock')
+    except OSError as exc:
+        fail(f'the device broker is not reachable ({exc.strerror})', 1)
+    sock.sendall(json.dumps({'argv': argv}).encode() + b'\n')
+    stream = sock.makefile('rb')
+    while True:
+        head = stream.read(5)
+        if len(head) < 5:
+            fail('connection to the broker lost', 1)
+        kind, size = head[:1], struct.unpack('>I', head[1:])[0]
+        data = stream.read(size)
+        if kind == b'x':
+            return int(data)
+        if kind == b'u':
+            path = argv[json.loads(data)['arg']]
+            with open(path, 'rb') as source:
+                sock.sendall(struct.pack('>Q', os.fstat(source.fileno()).st_size))
+                while True:
+                    chunk = source.read(1 << 20)
+                    if not chunk:
+                        break
+                    sock.sendall(chunk)
+            continue
+        target = sys.stdout.buffer if kind == b'o' else sys.stderr.buffer
+        target.write(data)
+        target.flush()
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)

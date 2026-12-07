@@ -1,0 +1,85 @@
+#!/bin/sh
+# Inside the runtime namespace (Alpine root). Called by runtime.sh on the Android side.
+#
+#   domains-runtime install            install packages (podman, crun, slirp4netns, ...)
+#   domains-runtime boot               mount every domain image, start its network and services
+#   domains-runtime domain D [UID [GiB]]  create (needs UID) or mount domain D
+#   domains-runtime enter [CMD...]     run CMD (default: login shell)
+#   domains-runtime down               stop every domain's containers and networks
+set -e
+PACKAGES="podman crun conmon catatonit util-linux e2fsprogs slirp4netns socat jq"
+
+cgroups() {
+  # Domain containers live in their own cgroup subtree, away from Android's apps/ and system/.
+  mkdir -p /sys/fs/cgroup/domains
+  echo +memory > /sys/fs/cgroup/domains/cgroup.subtree_control 2>/dev/null || true
+}
+
+loopdev() {
+  # /dev is a small tmpfs: create the node for the free loop device the kernel hands out.
+  # (losetup reports a device without a node as "/dev/loopN (lost)".)
+  n=$(losetup -f | grep -o '^/dev/loop[0-9]*')
+  [ -n "$n" ] || { echo "no free loop device" >&2; exit 1; }
+  # Major:minor from sysfs (Android loads loop with max_part=7, so minor = index * 8).
+  [ -e "$n" ] || { mm=$(cat /sys/block/${n#/dev/}/dev); mknod "$n" b ${mm%:*} ${mm#*:}; }
+  echo "$n"
+}
+
+domain() {
+  # D [UID SIZE LOW HIGH MEMORY]: the host passes its locked values; boot passes only D.
+  d=$1 uid=${2:-} low=${4:-} high=${5:-} mem=${6:-}
+  case "$d" in ''|*[!a-z0-9-]*) echo "bad domain name" >&2; exit 2 ;; esac
+  case "$uid" in *[!0-9]*) echo "bad uid" >&2; exit 2 ;; esac
+  img=/images/$d.img mnt=/domains/$d
+  if [ ! -e $img ]; then
+    # runtime.sh (Android side) created and labelled $img.new
+    [ -n "$uid" ] && [ -e $img.new ] || { echo "no image for domain $d (create: runtime.sh domain $d UID [GiB])" >&2; exit 2; }
+    mkfs.ext4 -q -F -L domain-$d -m 0 $img.new
+    mv $img.new $img
+  fi
+  mkdir -p $mnt
+  if ! mountpoint -q $mnt; then
+    dev=$(loopdev)
+    losetup "$dev" $img
+    mount -t ext4 -o nosuid,nodev,noatime "$dev" $mnt || { losetup -d "$dev"; exit 1; }
+  fi
+  chmod 700 $mnt
+  mkdir -p $mnt/storage $mnt/volumes $mnt/etc
+  # A domain's UID never changes once created (another domain's or root would break the wall).
+  if [ -f $mnt/etc/uid ]; then
+    [ -z "$uid" ] || [ "$uid" = "$(cat $mnt/etc/uid)" ] || { echo "domain $d: uid is $(cat $mnt/etc/uid), refusing $uid" >&2; exit 1; }
+    uid=$(cat $mnt/etc/uid)
+  fi
+  case "$uid" in 29[0-9][0-9]) ;; *) echo "domain $d: uid must be 2900-2999" >&2; exit 1 ;; esac
+  if [ -n "$high" ]; then echo "$low $high" > $mnt/etc/ports; fi
+  if [ -n "$mem" ]; then echo "$mem" > $mnt/etc/memory; fi
+  mkdir -p /sys/fs/cgroup/domains/$d
+  echo +memory > /sys/fs/cgroup/domains/$d/cgroup.subtree_control 2>/dev/null || true
+  [ -f $mnt/etc/memory ] && cat $mnt/etc/memory > /sys/fs/cgroup/domains/$d/memory.max
+  # Data owned by the domain's service user; storage only by root (podman).
+  chown $uid:$uid $mnt/volumes; chmod 700 $mnt/volumes
+  echo $uid > $mnt/etc/uid
+}
+
+down() {
+  for p in /run/domains/*/netd.pid; do [ -f "$p" ] && kill "$(cat $p)" 2>/dev/null || true; done
+  pkill -x slirp4netns 2>/dev/null || true
+  for d in $(ls /domains 2>/dev/null); do
+    mountpoint -q /domains/$d && dpodman $d stop -a -t 10 >/dev/null 2>&1 || true
+  done
+}
+
+cgroups
+case "${1:-}" in
+  install) apk update && apk add $PACKAGES ;;
+  boot)
+    for img in /images/*.img; do
+      [ -e "$img" ] || continue
+      d=$(basename $img .img)
+      domain $d && dsvc $d boot || echo "domain $d: boot failed" >&2
+    done ;;
+  domain) shift; domain "$@" ;;
+  enter) shift; [ $# -gt 0 ] || set -- /bin/sh -l; exec "$@" ;;
+  down) down ;;
+  *) sed -n '2,9p' "$0" >&2; exit 2 ;;
+esac

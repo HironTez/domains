@@ -1,0 +1,119 @@
+#!/usr/bin/python3 -I
+"""`domain` inside admin and project sessions, `project` inside admin sessions: commands the
+main machine runs for this domain.
+
+The container can't reach the main machine's Podman, service manager or hosts. These clients pass
+their terminal (stdin, stdout, stderr) over a socket ($DOMAIN_ENTER_SOCKET) to the session's
+broker, which checks the request and runs the command on that terminal.
+
+Admin session:
+
+  project enter [DOMAIN/]PROJECT [--rw OTHER]... [--port HOST[:CONTAINER]]... [-- COMMAND...]
+                                                   a project session of this domain; exit returns here
+                                                   (--rw: also mount OTHER project read-write;
+                                                   --port: publish on the main machine's 127.0.0.1)
+  domain status                                    the domain's state, last apply and its errors
+  domain service list                              services: host, state and ports
+  domain service status|logs|start|stop|restart [DOMAIN/]SERVICE [-n LINES] [--wait SECONDS]
+  domain service backup|backups [DOMAIN/]SERVICE
+  domain service secrets [DOMAIN/]SERVICE          secret names and whether each is set
+  domain service secret [DOMAIN/]SERVICE NAME [--generate | --unset]
+      set a declared secret: typed on this terminal (not shown) or one line on stdin (a pipe),
+      or a random value (--generate), or remove it (--unset). No command shows a value.
+
+Project session: `domain service secrets|secret|start|restart|logs|status`, only for this
+project's own services (project = ... or [build] project = ...).
+
+Only this domain. Everything else (LAN exposure, removing services, relock, rollback) stays on
+the main machine.
+"""
+import json
+import os
+import signal
+import socket
+import sys
+
+SOCKET = os.environ.get('DOMAIN_ENTER_SOCKET', '/run/domain-admin/enter.sock')
+PROG = os.path.basename(sys.argv[0])
+
+
+def fail(message, code=2):
+    print(f'{PROG}: {message}', file=sys.stderr)
+    sys.exit(code)
+
+
+def project_request(argv):
+    usage = 'usage: project enter [DOMAIN/]PROJECT [--rw OTHER]... [--port HOST[:CONTAINER]]... [-- COMMAND...]'
+    command, writes, ports = [], [], []
+    if '--' in argv:
+        split = argv.index('--')
+        argv, command = argv[:split], argv[split + 1:]
+    if argv and argv[0] != 'enter':
+        fail(f'only `project enter` works inside an admin session; run `project {argv[0]}` on the main machine')
+    words, rest = [], list(argv[1:])
+    while rest:
+        arg = rest.pop(0)
+        if arg == '--rw' or arg.startswith('--rw='):
+            value = arg.partition('=')[2] if '=' in arg else (rest.pop(0) if rest else '')
+            if not value or value.startswith('-'):
+                fail('--rw needs a project')
+            writes.append(value)
+        elif arg == '--port' or arg.startswith('--port='):
+            value = arg.partition('=')[2] if '=' in arg else (rest.pop(0) if rest else '')
+            if not value or value.startswith('-'):
+                fail('--port needs HOST_PORT or HOST_PORT:CONTAINER_PORT')
+            ports.append(value)
+        elif arg.startswith('-'):
+            fail(f'unknown option {arg}\n{usage}')
+        else:
+            words.append(arg)
+    if len(words) != 1:
+        fail(usage)
+    here = os.environ.get('DOMAIN', '')
+    domain, _, project = words[0].rpartition('/')
+    if domain and domain != here:
+        fail(f'this is an admin session of {here}; it can only enter {here} projects')
+    if not project:
+        fail(usage)
+    return {'project': project, 'command': command, 'rw': writes, 'ports': ports}
+
+
+def main(argv):
+    if not argv or argv[0] in ('-h', '--help', 'help'):
+        print(__doc__.strip())
+        return 0 if argv else 2
+    request = project_request(argv) if PROG == 'project' else {'domain': argv}
+
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.connect(SOCKET)
+    except OSError as exc:
+        fail(f'cannot reach the session broker at {SOCKET} ({exc.strerror})', 1)
+    socket.send_fds(sock, [json.dumps(request).encode() + b'\n'], [0, 1, 2])
+
+    def forward(code):   # the broker passes these on to the command
+        def handler(_signum, _frame):
+            try:
+                sock.send(code)
+            except OSError:
+                pass
+        return handler
+    signal.signal(signal.SIGWINCH, forward(b'W'))   # terminal resized
+    signal.signal(signal.SIGINT, forward(b'I'))     # Ctrl-C when the terminal isn't in raw mode
+    # SIGHUP/SIGTERM keep their default: this process dies, the broker sees the socket
+    # close and ends the command.
+
+    reply = b''
+    while not reply.endswith(b'\n'):
+        chunk = sock.recv(4096)
+        if not chunk:
+            fail('the session broker went away', 1)
+        reply += chunk
+    reply = json.loads(reply)
+    if 'error' in reply:
+        fail(reply['error'], 1)
+    return reply['exit']
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

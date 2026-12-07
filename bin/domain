@@ -1,0 +1,4 @@
+#!/bin/sh
+# Run from a checkout: bin/<cli> ARGS. `domain install` writes the same wrappers into bin_dir.
+here=$(dirname "$(readlink -f "$0")")
+PYTHONPATH="$here/../src${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m domains "$(basename "$0")" "$@"

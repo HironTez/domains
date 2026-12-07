@@ -1,0 +1,6 @@
+# Base /etc/hosts of sessions and project services (podman --hosts-file; Podman adds the container's
+# own name and host.containers.internal). `localhost` is IPv4 only: pasta forwards a session's
+# reach to this machine's services (-T) on 127.0.0.1 and ::1 alike, but those services listen on IPv4
+# only, so a client trying ::1 first got "connection reset" instead of a fallback to 127.0.0.1.
+127.0.0.1	localhost localhost.localdomain localhost4 localhost4.localdomain4
+::1	localhost6 localhost6.localdomain6 ip6-localhost ip6-loopback

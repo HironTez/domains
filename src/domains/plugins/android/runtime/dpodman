@@ -1,0 +1,37 @@
+#!/bin/sh
+# dpodman DOMAIN [PODMAN ARGS...]
+# Podman bound to one domain: its own storage, state, locks, networks and events.
+# Root-level tool; only the runtime itself and the admin use it directly.
+set -e
+d=$1; shift || true
+D=/domains/$d
+[ -n "$d" ] && [ -f "$D/etc/uid" ] || { echo "dpodman: unknown domain '$d'" >&2; exit 2; }
+run=/run/domains/$d
+mkdir -p $run $D/etc/networks
+cat > $D/etc/storage.conf <<C
+[storage]
+driver = "overlay"
+graphroot = "$D/storage"
+runroot = "$run/storage"
+C
+cat > $D/etc/containers.conf <<C
+[containers]
+# This kernel has no PID or user namespaces; cleanup is done through each container's cgroup.
+pidns = "host"
+userns = "host"
+cgroupns = "host"
+# No pids controller in this kernel.
+pids_limit = 0
+[engine]
+cgroup_manager = "cgroupfs"
+events_logger = "file"
+events_logfile_path = "$run/events.log"
+lock_type = "file"
+tmp_dir = "$run/libpod"
+volume_path = "$D/storage/volumes"
+static_dir = "$D/storage/libpod"
+[network]
+network_config_dir = "$D/etc/networks"
+C
+export CONTAINERS_CONF=$D/etc/containers.conf CONTAINERS_STORAGE_CONF=$D/etc/storage.conf
+exec podman "$@"

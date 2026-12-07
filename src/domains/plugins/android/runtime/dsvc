@@ -1,0 +1,265 @@
+#!/bin/sh
+# dsvc DOMAIN COMMAND [ARGS]   -- domain services on the phone (runs inside the runtime, as root)
+#
+#   put SVC            read a service spec (JSON) from stdin into /domains/D/services/SVC.json
+#   start SVC          (re)create and start the service's container
+#   ensure SVC         start it if its spec changed since the last start or it isn't running
+#   stop SVC | rm SVC  stop / remove container (rm also drops the spec; data volumes stay)
+#   purge SVC          remove container, spec, secrets and data volumes
+#   list               declared services and their state
+#   logs SVC [N]       last N log lines (default 100)
+#   net                ensure the domain's network namespace and its slirp4netns supervisor
+#   build SVC TAG      build localhost/phone-SVC:TAG from a context tar on stdin (no capabilities)
+#   image-exists SVC TAG
+#   seed SVC VOLUME    unpack a tar from stdin into the service's volume
+#   secret-set SVC NAME  store a secret value from stdin (one line)
+#   secret-unset SVC NAME | secret-names SVC   remove one / list the names (never the values)
+#   backup SVC         run the spec's backup.command in the container; the backup goes to stdout
+#   uplinks PORT...    this PC's host-service ports on localhost inside the domain's namespace
+#   boot               net + start every declared service (used at boot)
+#
+# Each domain has one network namespace (/run/netns/D) shared by its services, connected to the
+# phone by slirp4netns (userspace NAT). Services see each other on localhost; other domains and
+# Android's loopback are unreachable. Published ports appear on the phone's 127.0.0.1 only.
+set -eu
+d=${1:-}; cmd=${2:-}; shift 2 2>/dev/null || true
+D=/domains/$d
+case "$d" in ''|*[!a-z0-9-]*) echo "dsvc: bad domain" >&2; exit 2 ;; esac
+[ -f "$D/etc/uid" ] || { echo "dsvc: domain '$d' not mounted" >&2; exit 2; }
+uid=$(cat $D/etc/uid)
+RUN=/run/domains/$d
+NS=/run/netns/$d
+SOCK=$RUN/slirp.sock
+mkdir -p $RUN /run/netns $D/services $D/secrets $D/volumes
+chmod 700 $D/services $D/secrets
+
+dp() { dpodman "$d" "$@" 2>&1 | grep -v 'user namespace mappings' || true; }
+svcname() { case "$1" in ''|*[!a-z0-9-]*) echo "dsvc: bad service name" >&2; exit 2 ;; esac; }
+spec() { echo "$D/services/$1.json"; }
+api() { echo "$1" | socat -t 2 - UNIX-CONNECT:$SOCK 2>/dev/null; }
+
+fail() { echo "dsvc: $*" >&2; exit 1; }
+
+# Defense in depth: the host validates specs too, but only what passes here reaches podman.
+validate() {
+  local f=$1 low high hp cp
+  read -r low high < $D/etc/ports || fail "no port range for $d"
+  for hp in $(jq -r '.ports[]?.host' $f); do
+    case "$hp" in ''|*[!0-9]*) fail "bad port $hp" ;; esac
+    [ "$hp" -ge "$low" ] && [ "$hp" -le "$high" ] || fail "port $hp outside $low-$high"
+  done
+  for cp in $(jq -r '.ports[]?.container' $f); do case "$cp" in ''|*[!0-9]*) fail "bad port $cp" ;; esac; done
+  jq -e '(.env // {}) | to_entries | all(.key | test("^[A-Za-z_][A-Za-z0-9_]*$"))' $f >/dev/null || fail "bad env name"
+  jq -e '(.env // {}) | to_entries | all(.value | tostring | test("\n") | not)' $f >/dev/null || fail "newline in env value"
+  jq -e '(.secrets // []) | all(test("^[A-Za-z_][A-Za-z0-9_]*$"))' $f >/dev/null || fail "bad secret name"
+  jq -e '(.volumes // {}) | to_entries | all((.key | test("^/[A-Za-z0-9._/-]*$")) and (.key | test("(^|/)\\.\\.(/|$)") | not) and (.value | test("^[a-z0-9-]+$")))' $f >/dev/null || fail "bad volume"
+  jq -e '(.memory // "512m") | test("^[0-9]+[kmgKMG]?$")' $f >/dev/null || fail "bad memory"
+  jq -e '(.args // []) | all(test("^--(health-cmd|health-interval|health-retries|health-timeout|health-start-period|workdir|entrypoint|stop-timeout|shm-size|read-only|init|tmpfs)(=[^\n]*)?$"))' $f >/dev/null || fail "podman argument not allowed"
+}
+
+forward_all() {
+  local sf hp cp
+  for sf in $D/services/*.json; do
+    [ -e "$sf" ] || continue
+    jq -r '.ports[]? | "\(.host) \(.container)"' "$sf" | while read -r hp cp; do
+      api "{\"execute\":\"add_hostfwd\",\"arguments\":{\"proto\":\"tcp\",\"host_addr\":\"127.0.0.1\",\"host_port\":$hp,\"guest_port\":$cp}}" >/dev/null
+    done
+  done
+}
+
+netd() {
+  # Supervisor: keeps slirp4netns running and re-adds port forwards after each restart.
+  while :; do
+    rm -f $SOCK
+    slirp4netns --configure --mtu=65520 --disable-host-loopback --netns-type=path \
+      --api-socket $SOCK $NS tap0 >>$RUN/slirp.log 2>&1 &
+    pid=$!
+    for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S $SOCK ] && break; sleep 0.5; done
+    forward_all
+    wait $pid || true
+    echo "$(date) slirp4netns exited, restarting" >>$RUN/slirp.log
+    sleep 3
+  done
+}
+
+net() {
+  [ -e $NS ] && grep -q " $NS " /proc/mounts || { touch $NS; unshare --net=$NS ip link set lo up; }
+  if [ -f $RUN/netd.pid ] && kill -0 "$(cat $RUN/netd.pid)" 2>/dev/null; then forward_all; return; fi
+  setsid sh -c "exec \"$0\" $d _netd" </dev/null >/dev/null 2>&1 &
+  echo $! > $RUN/netd.pid
+  for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S $SOCK ] && break; sleep 0.5; done
+}
+
+start() {
+  # local: net() and validate() loop over other specs; globals here once started a service
+  # with another service's spec (2026-11-16).
+  local s=$1 f mem envf sec k pair name path v n i a rc out
+  f=$(spec $s); [ -f "$f" ] || { echo "dsvc: no spec for $s" >&2; exit 1; }
+  validate "$f"
+  net
+  set -- run -d --replace --name "$s" --restart always \
+    --label domain.service=1 --label domain.domain=$d \
+    --network ns:$NS --cgroup-parent=/domains/$d \
+    --user $uid:$uid --group-add 3003 --cap-drop all --security-opt no-new-privileges \
+    --log-opt max-size=10m
+  set -- "$@" --memory "$(jq -r '.memory // "512m"' "$f")"
+  # No SysV IPC in the phone's kernel: an LD_PRELOAD shim provides SysV shared memory (Postgres).
+  if [ "$(jq -r '.sysv_shm // false' "$f")" = true ]; then
+    set -- "$@" -v /usr/local/lib/domains/libsysvshm.so:/usr/local/lib/libsysvshm.so:ro \
+      --env LD_PRELOAD=/usr/local/lib/libsysvshm.so
+  fi
+  # Environment: plain values from the spec, generated secrets kept on the phone only.
+  envf=$RUN/$s.env; : > $envf; chmod 600 $envf
+  jq -r '.env // {} | to_entries[] | "\(.key)=\(.value)"' "$f" >> $envf
+  sec=$D/secrets/$s.env; touch $sec; chmod 600 $sec
+  for k in $(jq -r '.secrets[]?' "$f"); do
+    grep -q "^$k=" $sec || echo "$k=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')" >> $sec
+  done
+  cat $sec >> $envf
+  set -- "$@" --env-file $envf
+  # Volumes: /domains/D/volumes/SVC/NAME, owned by the domain user.
+  for pair in $(jq -r '.volumes // {} | to_entries[] | "\(.value)=\(.key)"' "$f"); do
+    name=${pair%%=*} path=${pair#*=}
+    svcname "$name"
+    v=$D/volumes/$s/$name; mkdir -p $v; chown $uid:$uid $D/volumes/$s $v
+    set -- "$@" -v "$v:$path"
+  done
+  n=$(jq -r '.args // [] | length' "$f")
+  i=0; while [ $i -lt $n ]; do set -- "$@" "$(jq -r ".args[$i]" "$f")"; i=$((i+1)); done
+  set -- "$@" "$(jq -r .image "$f")"
+  # Command: a JSON array, one element per argument.
+  n=$(jq -r '.command // [] | length' "$f")
+  i=0; while [ $i -lt $n ]; do set -- "$@" "$(jq -r ".command[$i]" "$f")"; i=$((i+1)); done
+  if out=$(dpodman "$d" "$@" 2>&1); then rc=0; else rc=$?; fi
+  rm -f $envf
+  [ $rc -eq 0 ] || { echo "$out" | grep -v 'user namespace mappings' >&2; return $rc; }
+  forward_all
+}
+
+# uplinks PORT...: host services of this domain on the phone's localhost:PORT, inside the domain's
+# network namespace only. adb reverse puts this PC's 127.0.0.1:PORT on the phone's loopback; the
+# relay pair carries it into the namespace through a Unix socket (loopback TCP doesn't cross
+# namespaces; Unix sockets do). Idempotent: unchanged ports with live relays are left alone.
+uplinks() {
+  local want port pid alive=1 f=$D/etc/uplinks pids=$RUN/uplinks.pids
+  want=$(printf '%s\n' "$@" | sort -n | tr '\n' ' ')
+  for port in "$@"; do case "$port" in ''|*[!0-9]*) fail "bad port $port" ;; esac; done
+  net
+  if [ -f $pids ]; then for pid in $(cat $pids); do kill -0 $pid 2>/dev/null || alive=0; done; else alive=0; fi
+  [ "$(cat $f 2>/dev/null)" = "$want" ] && [ $alive = 1 ] && return 0
+  [ -f $pids ] && kill $(cat $pids) 2>/dev/null; rm -f $pids $RUN/uplink-*.sock
+  echo "$want" > $f
+  for port in "$@"; do
+    sock=$RUN/uplink-$port.sock
+    setsid socat UNIX-LISTEN:$sock,fork,mode=600 TCP:127.0.0.1:$port </dev/null >/dev/null 2>&1 &
+    echo $! >> $pids
+    setsid nsenter --net=$NS socat TCP-LISTEN:$port,bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:$sock \
+      </dev/null >/dev/null 2>&1 &
+    echo $! >> $pids
+  done
+  echo "uplinks: ${want:-none}"
+}
+
+tag() { case "$1" in ''|*[!0-9a-f]*) fail "bad image tag" ;; esac; }
+envname() { case "$1" in ''|[0-9]*|*[!A-Za-z0-9_]*) fail "bad variable name" ;; esac; }
+
+# build SVC TAG < tar: build localhost/phone-SVC:TAG from a context tar (with a Containerfile).
+# Unprivileged: RUN steps get no capabilities and the domain's network namespace only.
+build() {
+  local s=$1 t=$2 ctx=$D/storage/build-$1 old
+  net
+  rm -rf "$ctx"; mkdir -p "$ctx"
+  tar -xf - -C "$ctx" --no-same-owner --no-same-permissions
+  [ -f "$ctx/Containerfile" ] || { rm -rf "$ctx"; fail "context has no Containerfile"; }
+  if dpodman "$d" build --network ns:$NS --cap-drop all --security-opt no-new-privileges \
+       --layers --label domain.service=$s -t "localhost/phone-$s:$t" -f "$ctx/Containerfile" "$ctx" 2>&1 \
+       | grep -v 'user namespace mappings' | tail -20; then :; fi
+  rm -rf "$ctx"
+  dpodman "$d" image exists "localhost/phone-$s:$t" || fail "build of $s failed"
+  # keep only the image in use and the previous one
+  dpodman "$d" images --filter "reference=localhost/phone-$s" --format '{{.Tag}}' 2>/dev/null \
+    | grep -vx "$t" | tail -n +2 | while read -r old; do dpodman "$d" rmi "localhost/phone-$s:$old" >/dev/null 2>&1 || true; done
+  echo "built localhost/phone-$s:$t"
+}
+
+# seed SVC VOLUME < tar: unpack into the service's data volume (owned by the domain user).
+seed() {
+  local v=$D/volumes/$1/$2
+  mkdir -p "$v"; chown $uid:$uid $D/volumes/$1 "$v"
+  tar -xf - -C "$v" --no-same-owner
+  chown -R $uid:$uid "$v"
+  echo "seeded $1/$2: $(du -sh "$v" | cut -f1)"
+}
+
+# secret-set SVC NAME < value: store NAME=value in the service's secrets (replacing it).
+secret_set() {
+  local sec=$D/secrets/$1.env val
+  sec=$D/secrets/$1.env; touch $sec; chmod 600 $sec
+  val=$(cat); case "$val" in *"
+"*) fail "secret value must be one line" ;; esac
+  { grep -v "^$2=" $sec || true; printf '%s=%s\n' "$2" "$val"; } > $sec.tmp && mv $sec.tmp $sec && chmod 600 $sec
+  touch $RUN/$1.changed
+  echo "secret $2 set for $1 (applied at its next start)"
+}
+
+secret_unset() {
+  local sec=$D/secrets/$1.env
+  [ -f $sec ] && grep -q "^$2=" $sec || fail "secret $2 is not set for $1"
+  { grep -v "^$2=" $sec || true; } > $sec.tmp && mv $sec.tmp $sec && chmod 600 $sec
+  touch $RUN/$1.changed
+  echo "secret $2 removed from $1 (applied at its next start)"
+}
+
+# backup SVC: the spec's backup.command, run inside the container; its stdout is the backup.
+backup() {
+  local f n i
+  f=$(spec $1); [ -f "$f" ] || fail "no spec for $1"
+  n=$(jq -r '.backup.command // [] | length' "$f"); [ "$n" -gt 0 ] || fail "$1 declares no backup"
+  set -- exec "$1"
+  i=0; while [ $i -lt $n ]; do set -- "$@" "$(jq -r ".backup.command[$i]" "$f")"; i=$((i+1)); done
+  dpodman "$d" "$@" 2>/dev/null
+}
+
+list() {
+  for f in $D/services/*.json; do
+    [ -e "$f" ] || continue
+    s=$(basename $f .json)
+    st=$(dp inspect -f '{{.State.Status}} since {{.State.StartedAt}}' "$s" | head -1)
+    case "$st" in Error*|"") st=absent ;; esac
+    cg=$(dp inspect -f '{{.Id}}' "$s" | head -1)
+    m=$(cat /sys/fs/cgroup/domains/$d/libpod-$cg/memory.current 2>/dev/null || echo 0)
+    ports=$(jq -r '[.ports[]? | "\(.host)->\(.container)"] | join(",")' $f)
+    printf '%-20s %-50s mem=%s ports=%s\n' "$s" "$st" "$(awk -v m=$m 'BEGIN{printf (m<1048576 ? "%dKiB" : "%.0fMiB"), (m<1048576 ? m/1024 : m/1048576)}')" "$ports"
+  done
+}
+
+case "$cmd" in
+  put) svcname "${1:-}"; t=$(spec $1).tmp; cat > $t
+    jq -e .image $t >/dev/null || { rm -f $t; fail "invalid spec"; }
+    ( validate $t ) || { rm -f $t; exit 1; }
+    if cmp -s $t $(spec $1); then rm -f $t; else mv $t $(spec $1); touch $RUN/$1.changed; fi ;;
+  ensure) svcname "${1:-}"
+    st=$(dp inspect -f '{{.State.Status}}' $1 | head -1); case "$st" in Error*) st=absent ;; esac
+    if [ -e $RUN/$1.changed ] || [ "$st" != running ]; then
+      start $1 >/dev/null && rm -f $RUN/$1.changed && echo "started ($([ "$st" = running ] && echo changed || echo was ${st:-absent}))"
+    fi ;;
+  start) svcname "${1:-}"; start $1 ;;
+  uplinks) shift 0; uplinks "$@" ;;
+  image-exists) svcname "${1:-}"; tag "${2:-}"; dpodman "$d" image exists "localhost/phone-$1:$2" ;;
+  build) svcname "${1:-}"; tag "${2:-}"; build "$1" "$2" ;;
+  seed) svcname "${1:-}"; svcname "${2:-}"; seed "$1" "$2" ;;
+  secret-set) svcname "${1:-}"; envname "${2:-}"; secret_set "$1" "$2" ;;
+  secret-unset) svcname "${1:-}"; envname "${2:-}"; secret_unset "$1" "$2" ;;
+  secret-names) svcname "${1:-}"; [ ! -f $D/secrets/$1.env ] || cut -d= -f1 $D/secrets/$1.env ;;
+  backup) svcname "${1:-}"; backup "$1" ;;
+  stop) svcname "${1:-}"; dp stop -t 20 $1 ;;
+  rm) svcname "${1:-}"; dp rm -f -t 20 $1; rm -f $(spec $1) ;;
+  purge) svcname "${1:-}"; dp rm -f -t 20 $1; rm -rf $(spec $1) $D/secrets/$1.env $D/volumes/$1 ;;
+  list) list ;;
+  logs) svcname "${1:-}"; dp logs --tail "${2:-100}" $1 ;;
+  net) net ;;
+  _netd) netd ;;
+  boot) net; [ -s $D/etc/uplinks ] && uplinks $(cat $D/etc/uplinks) >/dev/null
+    for f in $D/services/*.json; do [ -e "$f" ] && start "$(basename $f .json)"; done; true ;;
+  *) sed -n '2,19p' "$0" >&2; exit 2 ;;
+esac
