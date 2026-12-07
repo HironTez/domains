@@ -34,12 +34,13 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+from ... import config
 from ...devices import DeviceKind
 from ...hosts import register
 from ...hosts.remote import DsvcKind, Transport
 from ...util import Fail, log, run
 
-RUNTIME = Path(__file__).resolve().parent / 'runtime'
+RUNTIME = config.FILES / 'plugins' / 'android' / 'runtime'
 RT = '/data/domains/.runtime'
 ALPINE = 'https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64'
 UIDS = range(2900, 3000)                      # Android's OEM-reserved UIDs

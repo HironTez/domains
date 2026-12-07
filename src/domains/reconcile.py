@@ -6,6 +6,7 @@ re-creates host links every 30 s and serves the device brokers. `domain reap` (a
 session containers whose launcher is gone and prunes snapshots, archives and /d/tmp.
 """
 import os
+import shutil
 import threading
 import time
 
@@ -152,23 +153,73 @@ def ensure_project(dom, project):
 # Declarations: a git history, optionally pushed to a backup remote
 
 def _git(dom):
+    """git for the declarations: the git directory in data/state, the work tree decl/. No hooks
+    and no fsmonitor, whatever a configuration says."""
     git = config.get().git
     if not git:
         return None
-    return [git, '-C', str(dom.decl), '-c', 'user.name=domain-reconciler',
-            '-c', 'user.email=domain-reconciler@localhost', '-c', 'commit.gpgsign=false']
+    return [git, '--git-dir', str(dom.decl_git), '--work-tree', str(dom.decl),
+            '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
+            '-c', 'user.name=domain-reconciler', '-c', 'user.email=domain-reconciler@localhost',
+            '-c', 'commit.gpgsign=false']
+
+
+def ensure_decl_git(dom):
+    """Create the declarations' git directory; refuse while an older history sits in decl/.git."""
+    if (dom.decl_git / 'HEAD').is_file():
+        return
+    legacy = dom.decl / '.git'
+    if not legacy.is_symlink() and (legacy / 'HEAD').is_file():
+        raise Fail(f'{legacy}: the declarations\' history must move out of decl/, which sessions can '
+                   f'write: run `domain migrate {dom.name}`')
+    git = config.get().git
+    dom.decl_git.parent.mkdir(parents=True, exist_ok=True)
+    run([git, 'init', '-q', '--bare', '-b', 'main', str(dom.decl_git)], capture_output=True)
+    run([git, '--git-dir', str(dom.decl_git), 'config', 'core.bare', 'false'], capture_output=True)
+
+
+def adopt_decl_history(dom, dry_run=False):
+    """An older layout kept the history in decl/.git. Clone it into data/state/decl.git (only the
+    objects travel: hooks and configuration there came from sessions and are dropped, except the
+    backup remote's URL, which is printed to check), then move the old directory aside.
+    Returns a description of the change, or None."""
+    legacy = dom.decl / '.git'
+    if (dom.decl_git / 'HEAD').is_file() or legacy.is_symlink() or not (legacy / 'HEAD').is_file():
+        return None
+    if dry_run:
+        return 'decl/.git -> data/state/decl.git (history kept; hooks and configuration dropped)'
+    git = config.get().git
+    if not git:
+        raise Fail('git not found (set git = "..." in the configuration)')
+    url = run([git, 'config', '--file', str(legacy / 'config'), '--get', 'remote.origin.url'],
+              check=False, capture_output=True, text=True).stdout.strip()
+    dom.decl_git.parent.mkdir(parents=True, exist_ok=True)
+    run([git, 'clone', '-q', '--bare', '--no-local', '--no-hardlinks', legacy.resolve().as_uri(),
+         str(dom.decl_git)], capture_output=True)
+    base = [git, '--git-dir', str(dom.decl_git)]
+    run([*base, 'remote', 'remove', 'origin'], capture_output=True)
+    run([*base, 'config', 'core.bare', 'false'], capture_output=True)
+    if url:
+        run([*base, 'remote', 'add', 'origin', url], capture_output=True)
+    run([*base, '--work-tree', str(dom.decl), 'reset', '-q'], capture_output=True)
+    aside = dom.path('state', f'decl.git.pre-migrate-{int(time.time())}')
+    shutil.move(str(legacy), aside)
+    return (f'decl/.git -> data/state/decl.git (old directory: {aside})'
+            + (f'; backup remote kept: {url} (check it)' if url else ''))
 
 
 def commit_decl(dom, message):
     git = _git(dom)
     if not git:
         return
-    if not (dom.decl / '.git').exists():
-        run([*git, 'init', '-q', '-b', 'main'], capture_output=True)
-    run([*git, 'add', '-A'], capture_output=True)
-    if run([*git, 'diff', '--cached', '--quiet'], check=False).returncode:
-        run([*git, 'commit', '-q', '-m', message], capture_output=True)
-    backup_push(dom, git)
+    ensure_decl_git(dom)
+    # Sessions write the work tree, including .gitattributes: without the user's global and the
+    # system configuration, no filter driver or attributes file they define can be selected.
+    env = {**os.environ, 'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_ATTR_NOSYSTEM': '1'}
+    run([*git, 'add', '-A'], capture_output=True, env=env)
+    if run([*git, 'diff', '--cached', '--quiet', '--no-ext-diff', '--no-textconv'], check=False, env=env).returncode:
+        run([*git, 'commit', '-q', '--no-verify', '-m', message], capture_output=True, env=env)
+    backup_push(dom, git)   # with the user's configuration: its credential helper (no filters run)
 
 
 def backup_push(dom, git):

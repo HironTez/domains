@@ -120,10 +120,14 @@ class Systemd:
         return self._ctl('restart', f'{name}.service', capture=False).returncode
 
     def is_active(self, name):
+        if not shutil.which('systemctl'):
+            return False
         return self._ctl('is-active', '--quiet', f'{name}.service').returncode == 0
 
     def state(self, name, timer=False):
         """True if active, else a short description of the state (timer: of NAME.timer)."""
+        if not shutil.which('systemctl'):
+            return 'unknown (no systemctl)'
         state = self._ctl('is-active', f'{name}.{"timer" if timer else "service"}').stdout.strip()
         return True if state == 'active' else state or 'unknown'
 

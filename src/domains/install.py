@@ -15,7 +15,7 @@ import sys
 import tomllib
 from pathlib import Path
 
-from . import config, hosts as hostmod, locks
+from . import config, hosts as hostmod, locks, reconcile
 from .model import SCHEMA, Domain, all_domains
 from .platform import Unit, engine, manager, storage
 from .platform.engine import MIN_PODMAN
@@ -344,8 +344,10 @@ def migrate(name, phone_host='phone', dry_run=False):
     conf_path = decl / 'domain.toml'
     text = conf_path.read_text()
     conf = tomllib.loads(text)
+    history = reconcile.adopt_decl_history(Domain(name), dry_run=dry_run) \
+        if conf.get('schema') == SCHEMA else None
     if conf.get('schema') == SCHEMA and 'phone' not in conf:
-        log(f'{name}: already schema {SCHEMA}')
+        log(f'{name}: ' + (history or f'already schema {SCHEMA}'))
         return
     changes, writes, notes = [], {}, []
     header = '\n'.join(_leading_comments(text))
@@ -402,6 +404,8 @@ def migrate(name, phone_host='phone', dry_run=False):
     old_lock = data / 'state' / 'phone-lock.json'
     if old_lock.is_file():
         changes.append('state/phone-lock.json -> state/lock.json (ports, the host allocation, the device)')
+    if dry_run:
+        changes.append(reconcile.adopt_decl_history(Domain(name), dry_run=True) or 'decl history: nothing to move')
     for line in changes:
         print(f'  {line}')
     for line in notes:
@@ -444,6 +448,9 @@ def migrate(name, phone_host='phone', dry_run=False):
             new_ref = dom.tool_image(m[2]) if m[1] else dom.image(m[2])
             engine()('tag', ref, new_ref, check=False)
             engine()('rmi', ref, check=False)
+    history = reconcile.adopt_decl_history(Domain(name))
+    if history:
+        log(f'{name}: {history}')
     log(f'{name}: migrated to schema {SCHEMA}; check the result, then `domain apply {name}`')
 
 

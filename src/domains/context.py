@@ -80,11 +80,24 @@ def base_args():
             '-v', f'{SESSION_INIT}:{INIT}:ro']
 
 
+def _history_mount(dom):
+    """The declarations' history, read-only at /d/decl/.git (its mount point must be a directory;
+    sessions can replace it, so it is checked each time)."""
+    if not (dom.decl_git / 'HEAD').is_file():
+        return []
+    point = dom.decl / '.git'
+    if point.is_symlink() or (point.exists() and not point.is_dir()):
+        point.unlink()
+    point.mkdir(exist_ok=True)
+    return [(dom.decl_git, '/d/decl/.git', False)]
+
+
 def mounts_for(dom, kind, project=None, writes=()):
     """(source, target, writable) of one session kind. `writes`: other projects a project
     session also gets read-write (--rw)."""
     d = dom.data
     m = [(dom.decl, '/d/decl', kind != 'project'),
+         *_history_mount(dom),
          (d / 'identity', '/d/identity', True),
          (d / 'projects', '/d/projects', kind == 'admin')]
     if kind in ('project', 'service'):

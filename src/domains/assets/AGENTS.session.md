@@ -21,7 +21,7 @@ Everything you start (background jobs, daemons, nested containers) is killed whe
 |---|---|---|---|
 | `/d/projects/<p>` | every project of the domain | own project and `$DOMAIN_WRITABLE_PROJECTS` read-write; others read-only | read-only / read-write |
 | `/d/scopes/<s>` | tools shared by the projects of a scope | read-write for the project's scope chain | read-write |
-| `/d/decl` | declarations (a git repository, the source of truth) | read-only, except its scope chain's `scopes/<s>/` | read-write |
+| `/d/decl` | declarations (the source of truth; the reconciler commits them, `.git` is read-only history) | read-only, except its scope chain's `scopes/<s>/` | read-write |
 | `/d/tools/<t>` | tool units (SDKs, toolchains) | the connected ones | the live ones |
 | `/d/caches/<c>` | shared caches | the connected ones | all |
 | `/d/identity` | forge accounts, git configuration, coding agents' configuration | read-write | read-write |

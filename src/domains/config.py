@@ -3,7 +3,7 @@
 Read from $DOMAINS_CONFIG or $XDG_CONFIG_HOME/domains/config.toml (all keys optional):
 
     root = "~/domains"            # domains: ROOT/<domain>/{decl,data}
-    manual = "/path/to/dir"       # mounted read-only into sessions at /d/manual (default: docs/)
+    manual = "/path/to/dir"       # mounted read-only into sessions at /d/manual (default: docs/manual)
     engine = "/usr/bin/podman"    # container engine (default: podman on PATH)
     git = "/usr/bin/git"          # git for the declaration history (default: git on PATH;
                                   # set it to bypass a wrapper that blocks `git init`)
@@ -16,18 +16,64 @@ Hosts (machines that run a domain's services besides this one) are files next to
 $XDG_CONFIG_HOME/domains/hosts/<name>.toml, see docs/hosts.md. Nothing here is a domain's
 declaration: sessions never see or change this configuration.
 """
+import hashlib
 import os
 import shutil
 import sys
+import tempfile
 import tomllib
+import zipfile
 from functools import cache
 from pathlib import Path
 
 from .util import Fail, name_ok
 
 PACKAGE = Path(__file__).resolve().parent
-ASSETS = PACKAGE / 'assets'
 REPO = PACKAGE.parent.parent          # source checkout (bin/, docs/, examples/); absent in a zipapp
+
+
+def _files_root():
+    """A directory with the package's data files (assets, plugin runtimes, the remote agent): the
+    package itself, or, when it runs from a zipapp, a copy extracted once per build (sessions
+    bind-mount some of these files, which can't come from inside an archive)."""
+    if PACKAGE.is_dir():
+        return PACKAGE
+    archive = next((p for p in PACKAGE.parents if p.is_file()), None)
+    if archive is None or not zipfile.is_zipfile(archive):
+        raise Fail(f'cannot find the package files ({PACKAGE})')
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()[:16]
+    cache = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'domains'
+    target = cache / f'files-{digest}'
+    if (target / '.complete').is_file():
+        return target / PACKAGE.name
+    staging = Path(tempfile.mkdtemp(prefix='files-', dir=_mkdirs(cache)))
+    with zipfile.ZipFile(archive) as zf:
+        for info in zf.infolist():
+            name = info.filename
+            if not name.startswith(PACKAGE.name + '/') or name.endswith('/') or '__pycache__' in name:
+                continue
+            path = staging / name
+            if '..' in Path(name).parts:
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(zf.read(info))
+            mode = (info.external_attr >> 16) & 0o777
+            os.chmod(path, mode or 0o644)
+    (staging / '.complete').touch()
+    try:
+        staging.rename(target)
+    except OSError:                   # another process extracted it first
+        shutil.rmtree(staging, ignore_errors=True)
+    return target / PACKAGE.name
+
+
+def _mkdirs(path):
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+FILES = _files_root()
+ASSETS = FILES / 'assets'
 LOCAL = 'local'                       # the name of this machine as a host
 
 
@@ -49,7 +95,8 @@ class Config:
         self.data = data
         # DOMAINS_ROOT overrides the file (tests, a second tree on one machine).
         self.root = _expand(os.environ.get('DOMAINS_ROOT') or data.get('root') or Path.home() / 'domains')
-        self.manual = _expand(os.environ.get('DOMAIN_MANUAL_DIR') or data.get('manual') or REPO / 'docs' / 'manual')
+        bundled = REPO / 'docs' / 'manual' if (REPO / 'docs' / 'manual').is_dir() else FILES / 'manual'
+        self.manual = _expand(os.environ.get('DOMAIN_MANUAL_DIR') or data.get('manual') or bundled)
         engine = data.get('engine') or shutil.which('podman') or '/usr/bin/podman'
         self.engine = str(_expand(engine))
         git = data.get('git') or shutil.which('git')

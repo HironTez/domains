@@ -966,8 +966,8 @@ def _print_list(dom):
             state = manager().state(unit_name(dom.name, name))
         else:
             if s['host'] not in remote:
-                host = hostmod.get(s['host'])
                 try:
+                    host = hostmod.get(s['host'])
                     remote[s['host']] = remote_states(dom, host) if host.connected() else None
                 except Fail as exc:
                     remote[s['host']] = None

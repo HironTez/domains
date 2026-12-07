@@ -191,6 +191,13 @@ class Domain:
     def path(self, *parts):
         return self.data.joinpath(*parts)
 
+    @property
+    def decl_git(self):
+        """The declarations' git directory. It lives outside decl/, which sessions can write: a hook
+        or core.fsmonitor in decl/.git would run on this machine when the reconciler commits.
+        Sessions see it read-only at /d/decl/.git."""
+        return self.path('state', 'decl.git')
+
     def state(self, name):
         path = self.path('state', f'{name}.json')
         return json.loads(path.read_text()) if path.is_file() else {}

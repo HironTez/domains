@@ -480,3 +480,11 @@ def main(prog, argv):
     except KeyboardInterrupt:
         return 130
 
+
+
+def _entry(prog):
+    return lambda: sys.exit(main(prog, sys.argv[1:]))
+
+
+# console scripts of an installed package (pyproject.toml)
+entry_domain, entry_project, entry_scope, entry_tool = (_entry(p) for p in CLIS)

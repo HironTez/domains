@@ -23,10 +23,11 @@ import time
 from pathlib import Path
 
 from . import register
+from .. import config
 from .remote import DsvcKind, Transport
 from ..util import Fail, NAME, run
 
-AGENT = Path(__file__).resolve().parent.parent / 'remote' / 'dsvc.py'
+AGENT = config.FILES / 'remote' / 'dsvc.py'
 AGENT_PATH = '.local/share/domains/dsvc.py'      # relative to the account's home
 KEYS = {'kind', 'address', 'port', 'identity', 'python', 'options'}
 
