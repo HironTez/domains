@@ -1,0 +1,27 @@
+[project]
+name = "domains"
+dynamic = ["version"]
+description = "Walled workspaces for projects and coding agents: rootless Podman sessions, declared tools and services, other hosts"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+domain = "domains.cli:entry_domain"
+project = "domains.cli:entry_project"
+scope = "domains.cli:entry_scope"
+tool = "domains.cli:entry_tool"
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.dynamic]
+version = { attr = "domains.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+domains = ["assets/*", "plugins/android/runtime/**/*"]
