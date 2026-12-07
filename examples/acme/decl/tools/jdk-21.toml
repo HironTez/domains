@@ -1,0 +1,4 @@
+image = "docker.io/library/eclipse-temurin:21-jdk@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+subpath = "opt/java/openjdk"
+path = ["bin"]
+env = { JAVA_HOME = "/d/tools/jdk-21" }

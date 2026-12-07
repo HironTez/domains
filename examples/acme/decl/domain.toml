@@ -1,0 +1,11 @@
+# An example domain: a client's projects. Copy to ROOT/acme/decl (or `domain init acme` and
+# borrow from here). All names are made up.
+schema = 1
+image = "registry.fedoraproject.org/fedora:44"     # pin it: ...@sha256:<digest>
+ports = [21000, 21999]                             # locked on first use (domain relock)
+agents = ["claude-code", "codex"]                  # default: every known agent
+
+# Services of this domain may run on the host "server" (~/.config/domains/hosts/server.toml),
+# as this account there:
+[hosts.server]
+user = "acme-svc"

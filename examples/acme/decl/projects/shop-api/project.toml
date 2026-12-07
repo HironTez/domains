@@ -1,0 +1,9 @@
+scope = "web"
+tools = ["jdk-21"]
+
+[[repos]]
+url = "https://github.com/acme-corp/shop-api.git"
+account = "acme-bot"          # a forge login of this domain (domain account add acme acme-bot)
+
+[env]
+DATABASE_URL = "postgres://app@127.0.0.1:21300/shop"

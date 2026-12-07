@@ -1,0 +1,3 @@
+FROM parent
+RUN dnf -y install --setopt=install_weak_deps=False postgresql-server postgresql \
+ && dnf clean all

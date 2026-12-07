@@ -1,0 +1,9 @@
+# A commit of shop-ui, built and run on the host "server". Commit, then
+# `domain service restart acme/web`.
+host = "server"
+ports = ["21400:3000"]
+memory = "256m"
+[build]
+project = "shop-ui"
+repo = "shop-ui"
+ref = "main"

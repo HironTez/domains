@@ -1,0 +1,1 @@
+env = { npm_config_cache = "/d/caches/npm" }

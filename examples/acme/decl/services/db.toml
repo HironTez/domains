@@ -1,0 +1,6 @@
+image = "docker.io/library/postgres:17@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+ports = ["21300:5432"]
+volumes = { data = "/var/lib/postgresql/data" }
+secrets = ["POSTGRES_PASSWORD"]
+memory = "512m"
+backup = { command = ["pg_dumpall", "-U", "postgres"], keep = 14, suffix = "sql" }

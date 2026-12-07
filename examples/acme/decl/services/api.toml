@@ -1,0 +1,7 @@
+# The project's working tree, in its scope image (restart after changing code).
+project = "shop-api"
+workdir = "shop-api"
+command = ["npm", "start"]
+ports = ["21200:8080"]
+reach = [21300]                 # the database below
+secrets = ["STRIPE_KEY"]

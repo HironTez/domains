@@ -1,0 +1,4 @@
+parent = "base"
+caches = ["npm"]
+[env]
+PLAYWRIGHT_BROWSERS_PATH = "/d/scopes/web/browsers"

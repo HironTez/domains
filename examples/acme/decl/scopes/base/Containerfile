@@ -1,0 +1,5 @@
+# `FROM parent` is replaced by the image in domain.toml (root scope) or the parent's image.
+FROM parent
+RUN dnf -y install --setopt=install_weak_deps=False git gh bash-completion less procps-ng \
+      iproute nftables podman fuse-overlayfs nodejs npm python3 \
+ && dnf clean all

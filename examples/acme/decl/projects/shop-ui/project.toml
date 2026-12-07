@@ -1,0 +1,5 @@
+scope = "web"
+
+[[repos]]
+url = "https://github.com/acme-corp/shop-ui.git"
+account = "acme-bot"
