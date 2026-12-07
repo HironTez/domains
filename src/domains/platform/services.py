@@ -29,6 +29,8 @@ class Unit:
 
 def _quote(arg):
     arg = str(arg)
+    if any(ord(c) < 32 for c in arg):
+        raise Fail(f'control character in a unit file value: {arg!r}')
     if arg and not any(c in arg for c in ' "\'\\%$;'):
         return arg
     return '"' + arg.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%').replace('$', '$$') + '"'
@@ -57,6 +59,7 @@ class Systemd:
 
     def render(self, unit):
         env = {'PATH': os.environ.get('PATH', '/usr/local/bin:/usr/bin:/bin'), **unit.env}
+        _quote(unit.description)
         lines = ['[Unit]', f'Description={unit.description}', 'After=network-online.target', '',
                  '[Service]']
         lines += [f'Environment={_quote(f"{k}={v}")}' for k, v in env.items()]
