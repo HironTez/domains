@@ -85,7 +85,7 @@ def ensure_identity(identity):
         (identity / sub).mkdir(parents=True, exist_ok=True)
     gitconfig = identity / 'gitconfig'
     if not gitconfig.exists():
-        gitconfig.write_text(GITCONFIG)
+        gitconfig.write_text(GITCONFIG, encoding='utf-8')
 
 
 LOGGED_IN = re.compile(r'Logged in to (\S+) (?:account|as) ([A-Za-z0-9-]+)')

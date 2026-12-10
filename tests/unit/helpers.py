@@ -24,7 +24,8 @@ class MachineTest(unittest.TestCase):
         (conf_dir / 'config.toml').write_text('storage = "plain"\n')
         self.hosts_dir = conf_dir / 'hosts'
         env = {'DOMAINS_ROOT': str(self.root), 'DOMAINS_CONFIG': str(conf_dir / 'config.toml'),
-               'XDG_CONFIG_HOME': str(self.tmp / 'config'), 'XDG_CACHE_HOME': str(self.tmp / 'cache')}
+               'XDG_CONFIG_HOME': str(self.tmp / 'config'), 'XDG_CACHE_HOME': str(self.tmp / 'cache'),
+               'XDG_STATE_HOME': str(self.tmp / 'state')}
         saved = {k: os.environ.get(k) for k in env}
         os.environ.update(env)
 

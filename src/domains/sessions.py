@@ -26,7 +26,8 @@ from pathlib import Path
 
 from . import agents, config, context, devices, services, snapshots, tools
 from .platform import engine, storage
-from .util import SECRET_NAME, Fail, log, name_ok, parse_ports, proc_start
+from .platform.engine import refusals
+from .util import DECL_COVER, SECRET_NAME, Fail, declared_env, label_args, log, name_ok, parse_ports, proc_start
 
 ADMIN_CLIENT = config.ASSETS / 'admin-client'
 DEVICE_CLIENT = config.ASSETS / 'device'
@@ -299,7 +300,7 @@ def session_ports(dom, given):
     valid, _ = services.specs(dom, quiet=True)
     for name, s in valid.items():
         taken.update({h: f'service {name}' for h in s['ports']})
-    for s in dom.live_sessions():
+    for s in dom.live_sessions(check=True):
         taken.update({h: f'session {s.name}' for h, _ in s.ports})
     for host, _ in publish:
         if host in taken:
@@ -333,6 +334,12 @@ def manual_args():
         return ['-v', f'{manual}:/d/manual:ro']
     log(f'warning: no manual at {manual}/manual.md; the session has no /d/manual')
     return []
+
+
+def session_nested(dom, scope):
+    """Whether a session of SCOPE runs nested containers: the scope allows them and the derived
+    seccomp profile they need exists (engine.session_seccomp). Sets DOMAIN_NESTED (session-init)."""
+    return bool(dom.nested(scope)) and engine().session_seccomp() is not None
 
 
 def enter(dom, kind, project=None, command=None, writes=(), ports=()):
@@ -369,6 +376,8 @@ def enter(dom, kind, project=None, command=None, writes=(), ports=()):
     if not engine().image_exists(image):
         raise Fail(f'image {image} not built yet; run `domain apply {dom.name}`')
     context.ensure_identity(dom)
+    # Before the snapshot, log line and broker: a refused start leaves nothing behind.
+    mounts = context.mounts_for(dom, kind, project, writes)
     dom.path('tmp').mkdir(parents=True, exist_ok=True)
     agents.prepare(dom, [home, *(f'/d/projects/{p}' for p in writes)])
 
@@ -381,7 +390,7 @@ def enter(dom, kind, project=None, command=None, writes=(), ports=()):
         caches = list(dom.caches)
         connected = [t for t in dom.tools if tools.live(dom, t)]
     t_args, t_env, t_path = tools.container_args(dom, connected)
-    live = dom.live_sessions()
+    live = dom.live_sessions(check=True)
     others = [s for s in live if s.target == target]
     if kind == 'admin':
         busy = [f'{s.name} ({s.kind} {s.target})' for s in live]
@@ -409,6 +418,7 @@ def enter(dom, kind, project=None, command=None, writes=(), ports=()):
     if device_names:
         d_args += ['-v', f'{DEVICE_CLIENT}:/usr/local/bin/device:ro']
 
+    nested = session_nested(dom, scope)
     env = context.common_env(dom, scope)
     env.update({
         'HOME': home,
@@ -424,11 +434,12 @@ def enter(dom, kind, project=None, command=None, writes=(), ports=()):
         'DOMAIN_FORWARDED_PORTS': ' '.join(map(str, reached)),
         'DOMAIN_DEVICES': ' '.join(device_names),
         'DOMAIN_TMP': '/d/tmp',
+        'DOMAIN_NESTED': '1' if nested else '0',   # session-init: the lock
     })
     env.update(context.cache_env(dom, caches))
     env.update(t_env)
     if kind == 'project':   # project.toml [env]: e.g. where the project's services listen
-        env.update({k: str(v) for k, v in dom.projects[project].get('env', {}).items()})
+        env.update(declared_env(dom.projects[project].get('env'), f'project {project}'))
 
     a_args, broker = [], None
     if kind in ('admin', 'project'):
@@ -441,19 +452,16 @@ def enter(dom, kind, project=None, command=None, writes=(), ports=()):
 
     name = f'dom-{dom.name}-{project or kind}-{secrets.token_hex(3)}'
     tty = sys.stdin.isatty() and sys.stdout.isatty()
-    labels = {'domain.session': '1', 'domain.domain': dom.name, 'domain.kind': kind,
-              'domain.target': target, 'domain.launcher': f'{os.getpid()}:{proc_start(os.getpid())}'}
-    if writes:
-        labels['domain.writes'] = ','.join(writes)
-    if publish:
-        labels['domain.ports'] = ','.join(f'{h}:{c}' for h, c in publish)
     argv = engine().argv('run', '--rm', '--init', '-i', *(['-t'] if tty else []),
                          '--name', name, '--hostname', f'{dom.name}-{project or kind}', '--pull=never',
-                         *engine().session_options(dom.nested(scope)))
-    for key, value in labels.items():
-        argv += ['--label', f'{key}={value}']
+                         *engine().session_options(nested),
+                         *label_args(dom.name, {
+                             'domain.session': '1', 'domain.kind': kind, 'domain.target': target, DECL_COVER: '1',
+                             'domain.writes': ','.join(writes),
+                             'domain.ports': ','.join(f'{h}:{c}' for h, c in publish),
+                             'domain.launcher': f'{os.getpid()}:{proc_start(os.getpid())}'}))
     argv += [*context.base_args(),
-             *context.volume_args(context.mounts_for(dom, kind, project, writes)), *t_args,
+             *context.volume_args(mounts), *t_args,
              # Shared by every session of the domain (not by its services): handoffs.
              '-v', f'{dom.path("tmp")}:/d/tmp:rw',
              # Concurrent sessions of one target must not share inner container state.
@@ -473,7 +481,8 @@ def enter(dom, kind, project=None, command=None, writes=(), ports=()):
     for sig in (signal.SIGHUP, signal.SIGTERM):
         signal.signal(sig, stop)
     try:
-        return subprocess.run(argv).returncode
+        with refusals(argv):
+            return subprocess.run(argv).returncode
     finally:
         stop()
         if broker:
@@ -507,15 +516,15 @@ def enter_tool(dom, tool, command=None):
     env.update({'HOME': f'/d/tools/{tool}', 'DOMAIN_SESSION': 'tool', 'DOMAIN_SCOPE': scope,
                 'DOMAIN_TOOL': tool, 'DOMAIN_INNER_CLEAN': '1',
                 'PATH': ':'.join([*t_path, *h_path, context.scope_path(dom.order()[::-1])])})
-    env.update({k: str(v) for k, v in dom.tools[tool].get('env', {}).items()})
+    env.update(declared_env(dom.tools[tool].get('env'), f'tool {tool}'))
     name = f'dom-{dom.name}-tool-{tool}-{secrets.token_hex(3)}'
     tty = sys.stdin.isatty() and sys.stdout.isatty()
     argv = engine().argv('run', '--rm', '--init', '-i', *(['-t'] if tty else []), '--name', name,
                          '--hostname', f'{dom.name}-tool-{tool}', '--pull=never',
                          *engine().session_options(False),
-                         '--label', 'domain.session=1', '--label', f'domain.domain={dom.name}',
-                         '--label', 'domain.kind=tool', '--label', f'domain.target={dom.name}/tool-{tool}',
-                         '--label', f'domain.launcher={os.getpid()}:{proc_start(os.getpid())}',
+                         *label_args(dom.name, {
+                             'domain.session': '1', 'domain.kind': 'tool', 'domain.target': f'{dom.name}/tool-{tool}',
+                             DECL_COVER: '1', 'domain.launcher': f'{os.getpid()}:{proc_start(os.getpid())}'}),
                          *context.base_args(), '-v', f'{dom.path("identity")}:/d/identity:rw',
                          '-v', f'{dom.path("tools", tool)}:/d/tools/{tool}:rw', *h_args,
                          *context.terminfo_args(env['TERM']), '--workdir', f'/d/tools/{tool}')
@@ -523,7 +532,8 @@ def enter_tool(dom, tool, command=None):
         argv += ['--env', f'{key}={value}']
     argv += [image, context.INIT, *(command or [])]
     try:
-        return subprocess.run(argv).returncode
+        with refusals(argv):
+            return subprocess.run(argv).returncode
     finally:
         engine().remove(name)
 

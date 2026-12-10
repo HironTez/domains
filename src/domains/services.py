@@ -52,10 +52,11 @@ from pathlib import Path
 
 from . import config
 from . import hosts as hostmod
-from .model import Domain, all_domains
+from .model import Domain, all_domains, state_of
 from .platform import Unit, engine, manager, storage
-from .util import (NAME, SECRET_NAME, Fail, env_file_names, file_lock, log, parse_ports, run, sha,
-                   split_target, string_list, tree_bytes, update_env_file)
+from .util import (NO_SYS_ADMIN, ENV_NAME, label_args, NAME, RESERVED_ENV, SECRET_NAME, Fail, env_file_names, file_lock, log, parse_ports,
+                   decl_bytes, decl_files, escape_name, run, sha, split_target, string_list, tree_sha,
+                   update_env_file)
 
 KEYS = {'host', 'project', 'image', 'containerfile', 'build', 'command', 'workdir', 'ports', 'reach',
         'env', 'secrets', 'volumes', 'memory', 'user', 'podman_args', 'backup', 'consumers'}
@@ -98,8 +99,9 @@ def _foreign_ranges(dom):
         if other == dom.name:
             continue
         try:
-            ports = json.loads((config.get().root / other / 'data' / 'state' / 'lock.json').read_text()).get('ports')
-        except (OSError, ValueError):
+            ports = state_of(other, 'lock').get('ports')
+        except Fail as exc:
+            log(str(exc))
             continue
         if ports:
             found[other] = ports
@@ -117,11 +119,16 @@ def consumer_services(dom):
             shared = Domain(other)
             if not shared.config.get('shared'):
                 continue
-            low, high = shared.state('lock').get('ports') or (1, 0)
-        except Fail:
+            low, high = state_of(other, 'lock').get('ports') or (1, 0)
+        except Exception as exc:    # noqa: another domain's declarations (its sessions write them)
+            log(f'{other}: {exc}')
             continue
         for name, meta in shared.services.items():
-            if dom.name not in meta.get('consumers', []):
+            consumers = meta.get('consumers', [])
+            if not isinstance(consumers, list):
+                log(f'{other}/{escape_name(name)}: consumers must be a list of domains')
+                continue
+            if dom.name not in consumers:
                 continue
             try:
                 found |= {(other, name, h) for h, _ in parse_ports(f'{other}/{name}', meta.get('ports', []), low, high)}
@@ -219,13 +226,16 @@ def spec(dom, name):
     s['env'] = {}
     for key, value in env.items():
         value = str(value).lower() if isinstance(value, bool) else str(value)
-        if not SECRET_NAME.fullmatch(key) or '\n' in value or '\0' in value:
+        if not ENV_NAME.fullmatch(key) or '\n' in value or '\0' in value:
             raise Fail(f'{what}: bad env entry {key!r}')
+        if RESERVED_ENV.fullmatch(key):    # set by the launcher (session-init trusts them)
+            log(f'{what}: env {key} ignored (DOMAIN and DOMAIN_* are set by the launcher)')
+            continue
         s['env'][key] = value
     s['secrets'] = string_list(f'{what}: secrets', meta.get('secrets', []))
     for key in s['secrets']:
         if not SECRET_NAME.fullmatch(key):
-            raise Fail(f'{what}: bad secret name {key!r}')
+            raise Fail(f'{what}: bad secret name {key!r} (a variable name, not DOMAIN or DOMAIN_*)')
     both = set(s['secrets']) & set(s['env'])
     if both:
         raise Fail(f'{what}: {", ".join(sorted(both))} both in env and secrets')
@@ -369,6 +379,7 @@ def project_git(dom, project, repo, *args, text=True):
     network and no capability."""
     scope = dom.projects[project]['scope']
     argv = engine().argv('run', '--rm', '-i', '--pull=never', '--network=none', '--read-only', '--cap-drop=all',
+                         *label_args(dom.name),
                          '--security-opt', 'label=disable', '--security-opt', 'no-new-privileges',
                          '-v', f'{dom.path("projects", project)}:/d/projects/{project}:ro',
                          '--env', 'HOME=/tmp', '--env', 'GIT_NO_LAZY_FETCH=1',
@@ -387,7 +398,7 @@ def resolve_build(dom, s):
     rev = project_git(dom, b['project'], b['repo'], 'rev-parse', '--verify', f'{b["ref"]}^{{commit}}').strip()
     if not re.fullmatch(r'[0-9a-f]{40,64}', rev):
         raise Fail(f'{label(s)}: cannot resolve {b["ref"]!r} in {b["project"]}/{b["repo"]}')
-    cf_hash = hashlib.sha256((dom.decl / 'services' / b['containerfile']).read_bytes()).hexdigest()
+    cf_hash = hashlib.sha256(decl_bytes(dom.decl / 'services' / b['containerfile'])).hexdigest()
     return {'rev': rev, 'tag': rev[:12] + cf_hash[:8]}
 
 
@@ -403,22 +414,15 @@ def _tar(files):
 
 
 def _containerfile_context(dom, s):
-    """decl/services/<name>/ (regular files only) plus the Containerfile, as a tar."""
-    root = dom.decl / 'services' / s['name']
-    files = {}
-    if root.is_dir():
-        for path in sorted(root.rglob('*')):
-            if path.is_symlink():
-                log(f'{label(s)}: {path.relative_to(dom.decl)} is a symlink, left out of the build context')
-            elif path.is_file():
-                files[path.relative_to(root).as_posix()] = path.read_bytes()
-    files['Containerfile'] = (dom.decl / 'services' / s['containerfile']).read_bytes()
+    """decl/services/<name>/ (its regular files: decl_files, no link followed) plus the
+    Containerfile, as a tar."""
+    files = dict(decl_files(dom.decl / 'services' / s['name']))
+    files['Containerfile'] = decl_bytes(dom.decl / 'services' / s['containerfile'])
     return _tar(files)
 
 
 def _containerfile_tag(dom, s):
-    return sha((dom.decl / 'services' / s['containerfile']).read_bytes(),
-               tree_bytes(dom.decl / 'services' / s['name']))
+    return tree_sha(decl_bytes(dom.decl / 'services' / s['containerfile']), dom.decl / 'services' / s['name'])
 
 
 def _build_context(dom, s, rev):
@@ -426,7 +430,7 @@ def _build_context(dom, s, rev):
     archive = project_git(dom, b['project'], b['repo'], 'archive', '--format=tar', rev, text=False)
     buffer = io.BytesIO(archive)
     with tarfile.open(fileobj=buffer, mode='a') as tar:
-        data = (dom.decl / 'services' / b['containerfile']).read_bytes()
+        data = decl_bytes(dom.decl / 'services' / b['containerfile'])
         info = tarfile.TarInfo('Containerfile')
         info.size, info.mode = len(data), 0o644
         tar.addfile(info, io.BytesIO(data))
@@ -527,8 +531,8 @@ def local_argv(dom, name):
     # log driver none: conmon keeps no copy, the attached output reaches the unit's journal once.
     argv = engine().argv('--events-backend', 'file', 'run', '--rm', '--init', '--replace',
                          '--log-driver', 'none', '--name', container_name(dom.name, name), '--pull=never',
-                         '--security-opt', 'label=disable',
-                         '--label', f'domain.service={dom.name}/{name}', '--label', f'domain.domain={dom.name}',
+                         '--security-opt', 'label=disable', *NO_SYS_ADMIN,
+                         *label_args(dom.name, {'domain.service': f'{dom.name}/{name}'}),
                          '--hosts-file', str(context.HOSTS_FILE),
                          *engine().network(set(s['reach']) - inside))
     lan = _expose(dom, s)
@@ -832,7 +836,8 @@ def print_secrets(dom, s):
 
 
 def secret_command(dom, s, key, generate=False, unset=False):
-    if not key or not SECRET_NAME.fullmatch(key):
+    # --unset takes any stored name: one stored before DOMAIN* names were refused must go too.
+    if not key or not (SECRET_NAME.fullmatch(key) or (unset and key in secret_names(dom, s))):
         raise Fail('usage: domain service secret DOMAIN/SERVICE NAME [--generate | --unset]')
     if generate and unset:
         raise Fail('--generate or --unset, not both')
@@ -910,7 +915,7 @@ def backup_all(only_domain=None, only_service=None):
         try:
             dom = Domain(domain)
             valid, _ = specs(dom, quiet=True)
-        except Fail as exc:
+        except Exception as exc:    # noqa: BLE001 - its sessions write its declarations: never stop the others
             log(f'{domain}: {exc}')
             failures += 1
             continue

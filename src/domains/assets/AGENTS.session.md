@@ -21,7 +21,7 @@ Everything you start (background jobs, daemons, nested containers) is killed whe
 |---|---|---|---|
 | `/d/projects/<p>` | every project of the domain | own project and `$DOMAIN_WRITABLE_PROJECTS` read-write; others read-only | read-only / read-write |
 | `/d/scopes/<s>` | tools shared by the projects of a scope | read-write for the project's scope chain | read-write |
-| `/d/decl` | declarations (the source of truth; the reconciler commits them, `.git` is read-only history) | read-only, except its scope chain's `scopes/<s>/` | read-write |
+| `/d/decl` | declarations (the source of truth; the reconciler commits them, `.git` is read-only history; a git repository inside it is never recorded) | read-only, except its scope chain's `scopes/<s>/` | read-write |
 | `/d/tools/<t>` | tool units (SDKs, toolchains) | the connected ones | the live ones |
 | `/d/caches/<c>` | shared caches | the connected ones | all |
 | `/d/identity` | forge accounts, git configuration, coding agents' configuration | read-write | read-write |
@@ -48,7 +48,7 @@ Each repository uses a fixed account. Declared repositories are cloned with it; 
 
 ## Containers inside the session
 
-`podman` works (rootless, nested) where the scope provides it and allows nested containers. Containers die with the session.
+`podman` works (rootless, nested) where the scope provides it and allows nested containers. Containers die with the session. Such a session runs in user, mount, PID and network namespaces of its own, so its read-only mounts stay read-only even for root in it (`mount -o remount,rw` and `umount` are refused); `ps` shows only the session's processes. Without `/dev/net/tun` on the machine (or pasta in the image), the session shares the container's network and nested containers need `--network=host`.
 
 ## Services of the domain
 

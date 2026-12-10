@@ -41,7 +41,7 @@ The session manual (`assets/AGENTS.session.md`) is mounted read-only where each 
 
 **Network.** Sessions use pasta. The ports a session may reach on the main machine's loopback are forwarded into it one by one (`-T`): the domain's own services, shared services that list the domain as a consumer, and for a project session the `reach` ports of its project's services. Nothing else on the main machine's loopback is reachable. `localhost` is IPv4 inside (a hosts file plus an nft rule against `::1` on forwarded ports, which pasta would otherwise forward to `::1` on the main machine). `--port HOST:CONTAINER` publishes a session port on the main machine's `127.0.0.1` for the session's lifetime.
 
-**Nested containers** run rootless inside the session's user namespace (`SYS_ADMIN` and `NET_ADMIN` there, `/dev/fuse`, no SELinux label, default seccomp, no `--privileged`), with storage in the project's home. A scope can turn them off (`nested_containers = false`).
+**Nested containers** run rootless inside the session's user namespace (every capability in a user namespace of their own, none beyond `NET_ADMIN` in the container, `/dev/fuse`, no SELinux label, the default seccomp profile as with `SYS_ADMIN`, no `--privileged`), with storage in the project's home. A scope can turn them off (`nested_containers = false`). Such a session runs in a child user namespace with its own mount, PID and network namespaces, so that the kernel locks its read-only mounts ([security.md](security.md#read-only-mounts-in-sessions-with-nested-containers)); `/dev/net/tun` lets pasta connect its network.
 
 **Admin and project sessions talk to the main machine through a broker.** The launcher listens on a socket mounted into the session. The session's `domain` (and in admin sessions `project`) client passes its terminal over it. The launcher accepts a fixed list of commands for that domain (`sessions.ADMIN_ACTIONS`, `PROJECT_ACTIONS`), runs them and logs each. Project sessions get only their own project's services. Removals, LAN exposure, relock and rollbacks are never reachable from a session.
 
@@ -54,7 +54,7 @@ The session manual (`assets/AGENTS.session.md`) is mounted read-only where each 
 - creates projects and clones their repositories in a throwaway container with the domain's identity;
 - makes connected tool units live, archives unused ones after a grace period;
 - creates, updates and restarts services on every host;
-- commits the declarations and pushes them if a remote is configured. The git directory is `data/state/decl.git`, outside the session-writable `decl/` (sessions see it read-only at `/d/decl/.git`), and commits run without hooks, fsmonitor, or the user's global and system git configuration: everything in `decl/` is session input.
+- commits the declarations and pushes them to branch `decl-<domain>` if a remote is configured (by hand: `git --git-dir data/state/decl.git remote add origin <url>`). The git directory is `data/state/decl.git`, outside the session-writable `decl/` (sessions see it read-only at `/d/decl/.git`), and commits run without hooks, fsmonitor, or the user's global and system git configuration: everything in `decl/` is session input.
 
 It never deletes. A removed declaration shows up in `domain status` until it is removed with an explicit command.
 

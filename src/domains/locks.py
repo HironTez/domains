@@ -8,7 +8,7 @@ data/state/lock.json, which sessions can't reach. `domain relock DOMAIN --yes` (
 adopts changed values.
 """
 from . import hosts as hostmod
-from .model import PORT_BOUNDS, all_domains
+from .model import PORT_BOUNDS, all_domains, state_of
 from .util import Fail
 
 KEYS = ('ports', 'hosts', 'devices')
@@ -21,11 +21,13 @@ def _declared(dom):
 
 
 def _others(dom):
-    from .model import Domain
+    """(domain, lock) of every other domain with a lock: read from data/state directly, so another
+    domain's declarations (its sessions write them) never stop this one's validation. A lock that
+    can't be read is a Fail: nothing is validated against an unknown lock."""
     for other in all_domains():
         if other == dom.name:
             continue
-        lock = Domain(other).state('lock')
+        lock = state_of(other, 'lock')
         if lock:
             yield other, lock
 

@@ -1,9 +1,11 @@
 """`domain status DOMAIN`: what is declared, what exists, what differs."""
+import builtins
+import sys
 import time
 
 from . import devices, forge, hosts as hostmod, locks, reconcile, services, snapshots, tools
 from .platform import storage
-from .util import Fail
+from .util import Fail, escape_name, escape_text
 
 
 def _when(stamp):
@@ -11,14 +13,19 @@ def _when(stamp):
 
 
 def show(dom, drift_lines=5):
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(errors='backslashreplace')      # names in decl/ may not be UTF-8
+
+    def print(*text, **kw):     # names sessions chose (paths, caches, archives) without terminal escapes
+        builtins.print(*(escape_text(t) for t in text), **kw)
     print(f'domain {dom.name}' + (' (shared)' if dom.config.get('shared') else ''))
     last = dom.state('apply')
     if last:
         print(f'  last apply: {_when(last["time"])} ' + ('ok' if last['ok'] else 'FAILED'))
         if not last['ok']:
-            print('    ' + (last['error'] or '').replace('\n', '\n    ')[:3000])
+            print('    ' + escape_text(last['error'] or '').replace('\n', '\n    ')[:3000])
     for problem in dom.problems:
-        print(f'  PROBLEM: {problem}')
+        print(f'  PROBLEM: {escape_name(problem)}')
     try:
         lock = dom.lock()
         ports = lock.get('ports')
@@ -66,7 +73,7 @@ def show(dom, drift_lines=5):
         directory = dom.path(kind)
         for path in sorted(directory.iterdir()) if directory.is_dir() else []:
             if path.name not in declared:
-                print(f'  UNDECLARED {kind[:-1]} data: {path} (remove with `{kind[:-1]} rm`)')
+                print(f'  UNDECLARED {kind[:-1]} data: {escape_name(path)} (remove with `{kind[:-1]} rm`)')
 
     names = set(dom.caches) | ({p.name for p in dom.path('caches').iterdir()} if dom.path('caches').is_dir() else set())
     if names:
@@ -76,7 +83,7 @@ def show(dom, drift_lines=5):
             note = '' if cache in dom.caches else '  UNDECLARED'
             if dom.path('caches', cache).exists() and not users:
                 note += '  UNUSED (domain cache prune)'
-            print(f'  {cache:<16} users={",".join(users) or "-"}{note}')
+            print(f'  {escape_name(cache):<16} users={",".join(users) or "-"}{note}')
 
     live_units = tools.live_units(dom)
     folder = dom.path('archive', 'tools')
@@ -112,7 +119,7 @@ def show(dom, drift_lines=5):
         except Fail as exc:
             kind = f'? ({exc})'
         line = f'  host {name} ({kind}): '
-        line += (f'last apply {_when(entry["time"])} ' + ('ok' if entry['ok'] else f'FAILED: {entry["error"]}')) \
+        line += (f'last apply {_when(entry["time"])} ' + ('ok' if entry['ok'] else f'FAILED: {escape_text(entry["error"])}')) \
             if entry else 'not applied yet'
         print(line)
     for name, (host, alloc) in devices.allocations(dom).items():

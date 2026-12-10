@@ -15,11 +15,11 @@ import sys
 import tomllib
 from pathlib import Path
 
-from . import config, hosts as hostmod, locks, reconcile
-from .model import SCHEMA, Domain, all_domains
+from . import config, hosts as hostmod, locks
+from .model import SCHEMA, Domain, all_domains, state_of
 from .platform import Unit, engine, manager, storage
 from .platform.engine import MIN_PODMAN
-from .util import DOMAIN, Fail, log, login_name, name_ok, write_atomic
+from .util import DOMAIN, Fail, escape_name, log, login_name, name_ok, read_decl, read_toml, write_atomic
 
 CLIS = ('domain', 'project', 'scope', 'tool')
 UNITS = {
@@ -60,7 +60,7 @@ def install(units=True):
     conf.bin_dir.mkdir(parents=True, exist_ok=True)
     for cli in CLIS:
         path = conf.bin_dir / cli
-        if path.exists() and not path.read_text(errors='replace').startswith('#!/bin/sh\n# installed by `domain install`'):
+        if path.exists() and not path.read_text(encoding='utf-8', errors='replace').startswith('#!/bin/sh\n# installed by `domain install`'):
             raise Fail(f'{path} exists and was not installed by domains; move it away first')
         write_atomic(path, wrapper(cli), mode=0o755)
     log(f'commands: {", ".join(CLIS)} in {conf.bin_dir}')
@@ -71,7 +71,7 @@ def install(units=True):
         target = completion_dir()
         target.mkdir(parents=True, exist_ok=True)
         for cli in CLIS:
-            write_atomic(target / cli, completion.read_text())
+            write_atomic(target / cli, completion.read_text(encoding='utf-8'))
     if not conf.path.is_file():
         write_atomic(conf.path, DEFAULT_CONFIG.format(root=conf.root))
         log(f'configuration: {conf.path} (defaults)')
@@ -106,7 +106,7 @@ def uninstall():
     manager().reload()
     for cli in CLIS:
         path = conf.bin_dir / cli
-        if path.is_file() and path.read_text(errors='replace').startswith('#!/bin/sh\n# installed by `domain install`'):
+        if path.is_file() and path.read_text(encoding='utf-8', errors='replace').startswith('#!/bin/sh\n# installed by `domain install`'):
             path.unlink()
         (completion_dir() / cli).unlink(missing_ok=True)
     log('removed the commands and units; domains, their data and their service units stay '
@@ -130,11 +130,12 @@ def free_range(size=RANGE_SIZE):
     """The first free block of `size` ports in RANGE_SEARCH that no domain declares or locked."""
     taken = []
     for name in all_domains():
+        declared = None
         try:
-            dom = Domain(name)
-        except Fail:
-            continue
-        for ports in (dom.state('lock').get('ports'), dom.config.get('ports')):
+            declared = Domain(name).config.get('ports')
+        except Exception:       # noqa: its sessions write its declarations; its lock still counts
+            pass
+        for ports in (state_of(name, 'lock').get('ports'), declared):
             if isinstance(ports, list) and len(ports) == 2:
                 taken.append(tuple(ports))
     low = RANGE_SEARCH[0]
@@ -183,9 +184,9 @@ def init(name, image=None, ports=None, shared=False):
     text = DOMAIN_TOML.format(schema=SCHEMA, image=image or DEFAULT_IMAGE, low=ports[0], high=ports[1])
     if shared:
         text += 'shared = true     # infrastructure for other domains (services list `consumers`)\n'
-    (decl / 'domain.toml').write_text(text)
-    (decl / 'scopes' / 'base' / 'Containerfile').write_text(BASE_CONTAINERFILE)
-    (decl / 'scopes' / 'base' / 'scope.toml').write_text('# The root scope (no parent).\n')
+    (decl / 'domain.toml').write_text(text, encoding='utf-8')
+    (decl / 'scopes' / 'base' / 'Containerfile').write_text(BASE_CONTAINERFILE, encoding='utf-8')
+    (decl / 'scopes' / 'base' / 'scope.toml').write_text('# The root scope (no parent).\n', encoding='utf-8')
     for sub in ('data',):
         storage().subvolume(root / sub)
     log(f'{name}: created {decl} (ports {ports[0]}-{ports[1]})')
@@ -199,15 +200,19 @@ def init(name, image=None, ports=None, shared=False):
 
 def doctor():
     """Print checks; returns the number of failures."""
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(errors='backslashreplace')      # names in decl/ may not be UTF-8
     failures = 0
 
     def check(ok, what, hint=''):
         nonlocal failures
-        print(f'  {"ok  " if ok else "FAIL"} {what}' + (f'\n         {hint}' if hint and not ok else ''))
+        # Stored errors and declarations' names may be a session's: one line each.
+        print(f'  {"ok  " if ok else "FAIL"} {escape_name(what)}'
+              + (f'\n         {escape_name(hint)}' if hint and not ok else ''))
         failures += not ok
 
     def note(what):
-        print(f'  note {what}')
+        print(f'  note {escape_name(what)}')
 
     conf = config.get()
     print('machine:')
@@ -223,7 +228,7 @@ def doctor():
     user = login_name()
     for path in ('/etc/subuid', '/etc/subgid') if os.getuid() else ():
         try:
-            ok = any(line.split(':')[0] == user for line in Path(path).read_text().splitlines())
+            ok = any(line.split(':')[0] == user for line in Path(path).read_text(encoding='utf-8').splitlines())
         except OSError:
             ok = False
         check(ok, f'{path} has {user}', f'usermod --add-subuids 100000-165535 --add-subgids 100000-165535 {user}')
@@ -269,7 +274,7 @@ def doctor():
     for name in all_domains():
         try:
             dom = Domain(name)
-        except Fail as exc:
+        except Exception as exc:    # noqa: BLE001 - its sessions write its declarations: never stop the others
             check(False, name, str(exc))
             continue
         check(not dom.problems, name, '; '.join(dom.problems))
@@ -277,7 +282,7 @@ def doctor():
             drift = locks.drift(dom)
             if drift:
                 note(f'{name}: declared {", ".join(drift)} differ from the lock (domain relock {name} --yes)')
-        except Fail as exc:
+        except Exception as exc:    # noqa: BLE001 - its sessions write its declarations: never stop the others
             check(False, f'{name} lock', str(exc))
         last = dom.state('apply')
         if last and not last.get('ok'):
@@ -342,12 +347,10 @@ def migrate(name, phone_host='phone', dry_run=False):
     root = config.get().root / name
     decl, data = root / 'decl', root / 'data'
     conf_path = decl / 'domain.toml'
-    text = conf_path.read_text()
-    conf = tomllib.loads(text)
-    history = reconcile.adopt_decl_history(Domain(name), dry_run=dry_run) \
-        if conf.get('schema') == SCHEMA else None
+    text = read_decl(conf_path)
+    conf = read_toml(conf_path)
     if conf.get('schema') == SCHEMA and 'phone' not in conf:
-        log(f'{name}: ' + (history or f'already schema {SCHEMA}'))
+        log(f'{name}: already schema {SCHEMA}')
         return
     changes, writes, notes = [], {}, []
     header = '\n'.join(_leading_comments(text))
@@ -371,7 +374,7 @@ def migrate(name, phone_host='phone', dry_run=False):
 
     uplinks = []
     for path in sorted((decl / 'services').glob('*.toml')):
-        meta = tomllib.loads(path.read_text())
+        meta = read_toml(path)
         before = dict(meta)
         if 'host_ports' in meta:
             meta['reach'] = meta.pop('host_ports')
@@ -387,7 +390,7 @@ def migrate(name, phone_host='phone', dry_run=False):
             changes.append(f'services/{path.name}: host_ports -> reach, phone/phone_link removed')
     phone_dir = decl / 'phone'
     for path in sorted(phone_dir.glob('*.toml')) if phone_dir.is_dir() else []:
-        meta = tomllib.loads(path.read_text())
+        meta = read_toml(path)
         meta = {'host': phone_host, **meta}
         if 'volumes' in meta:
             meta['volumes'] = {vol: cpath for cpath, vol in meta['volumes'].items()}
@@ -404,8 +407,6 @@ def migrate(name, phone_host='phone', dry_run=False):
     old_lock = data / 'state' / 'phone-lock.json'
     if old_lock.is_file():
         changes.append('state/phone-lock.json -> state/lock.json (ports, the host allocation, the device)')
-    if dry_run:
-        changes.append(reconcile.adopt_decl_history(Domain(name), dry_run=True) or 'decl history: nothing to move')
     for line in changes:
         print(f'  {line}')
     for line in notes:
@@ -415,7 +416,7 @@ def migrate(name, phone_host='phone', dry_run=False):
         return
     for path, content in writes.items():
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content)
+        path.write_text(content, encoding='utf-8')
     if phone_dir.is_dir():
         for path in sorted(phone_dir.iterdir()):
             if path.suffix != '.toml':
@@ -425,7 +426,7 @@ def migrate(name, phone_host='phone', dry_run=False):
         phone_dir.rmdir()
     if old_lock.is_file():
         import json
-        old = json.loads(old_lock.read_text())
+        old = json.loads(old_lock.read_text(encoding='utf-8'))
         lock = {'ports': old.get('ports')}
         if old.get('uid') is not None:
             lock['hosts'] = {phone_host: {'uid': old['uid'], 'memory': old.get('memory') or '4g',
@@ -448,9 +449,6 @@ def migrate(name, phone_host='phone', dry_run=False):
             new_ref = dom.tool_image(m[2]) if m[1] else dom.image(m[2])
             engine()('tag', ref, new_ref, check=False)
             engine()('rmi', ref, check=False)
-    history = reconcile.adopt_decl_history(Domain(name))
-    if history:
-        log(f'{name}: {history}')
     log(f'{name}: migrated to schema {SCHEMA}; check the result, then `domain apply {name}`')
 
 
@@ -466,7 +464,7 @@ def _leading_comments(text):
 def _rewrite_service(source, meta):
     """A service file with the original leading comments and the new keys (the old file stays in
     the declarations' git history)."""
-    return dump_toml(meta, '\n'.join(_leading_comments(source.read_text())))
+    return dump_toml(meta, '\n'.join(_leading_comments(read_decl(source))))
 
 
 # --------------------------------------------------------------------------
@@ -501,7 +499,7 @@ def host_list():
         users = []
         for domain in all_domains():
             try:
-                lock = Domain(domain).state('lock')
+                lock = state_of(domain, 'lock')
             except Fail:
                 continue
             if name in lock.get('hosts', {}) or name in lock.get('devices', {}):
@@ -531,7 +529,7 @@ def host_add(name, kind, pairs):
     if path.exists():
         raise Fail(f'{path} exists')
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(dump_toml(conf, f'# host {name}: see docs/hosts.md'))
+    path.write_text(dump_toml(conf, f'# host {name}: see docs/hosts.md'), encoding='utf-8')
     hostmod.reset()
     log(f'host {name}: {path}; domains use it with [hosts.{name}] in decl/domain.toml')
 

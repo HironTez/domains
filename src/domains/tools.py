@@ -17,7 +17,7 @@ import time
 
 from .model import Domain
 from .platform import engine, storage
-from .util import Fail, file_lock, log
+from .util import Fail, build_copy, declared_env, file_lock, log
 
 TOOL_GRACE = float(os.environ.get('DOMAIN_TOOL_GRACE', 3600))
 
@@ -71,9 +71,9 @@ def _ensure(dom, tool):
                 engine()('tag', ident, image)
             else:
                 log(f'{dom.name}: building tool {tool}')
-                directory = dom.decl / 'tools' / tool
-                result = engine()('build', '--label', f'domain.tool={tool}', '-t', image,
-                                  '-f', str(directory / 'Containerfile'), str(directory), check=False)
+                with build_copy(dom, dom.decl / 'tools' / tool) as ctx:
+                    result = engine()('build', '--label', f'domain.tool={tool}', '-t', image,
+                                      '-f', str(ctx / 'Containerfile'), str(ctx), check=False)
                 if result.returncode:
                     raise Fail(f'build of tool {tool} failed:\n{result.stdout[-3000:]}{result.stderr[-2000:]}')
             archive.unlink(missing_ok=True)
@@ -147,7 +147,7 @@ def container_args(dom, tools):
             args += ['-v', f'{dom.path("tools", tool)}:{target}:rw']
         else:
             args += engine().image_mount(dom.tool_image(tool), target, meta.get('subpath'))
-        env.update({k: str(v) for k, v in meta.get('env', {}).items()})
+        env.update(declared_env(meta.get('env'), f'tool {tool}'))
         path += [f'{target}/{p}'.rstrip('/') for p in meta.get('path', [])]
     return args, env, path
 
@@ -167,11 +167,14 @@ def live_units(dom):
 
 def in_use(dom, tool):
     users = {f'{dom.name}/{p}' for p in dom.tool_users(tool)} if tool in dom.tools else set()
-    return [s for s in dom.live_sessions() if s.target in users or s.kind in ('domain', 'admin', 'tool')]
+    return [s for s in dom.live_sessions(check=True) if s.target in users or s.kind in ('domain', 'admin', 'tool')]
 
 
 def archive_unused(dom, grace=TOOL_GRACE):
-    """Archive live tools no project uses once they've been unused for `grace` seconds."""
+    """Archive live tools no project uses once they've been unused for `grace` seconds. Not while
+    the declarations have problems: a tool left out because its file did not load is not unused."""
+    if dom.problems:
+        return
     now = time.time()
     for tool, kind in live_units(dom).items():
         used = bool(tool in dom.tools and dom.tool_users(tool))
@@ -185,7 +188,13 @@ def archive_unused(dom, grace=TOOL_GRACE):
         if used or now - since < grace:
             continue
         with tool_lock(dom, tool):
-            if in_use(dom, tool):
+            try:
+                busy = in_use(dom, tool)
+            except Fail as exc:     # the engine can't tell: maybe in use
+                log(f'{dom.name}: tool {tool} is unused, but running sessions can\'t be listed ({exc}); '
+                    'archiving later')
+                continue
+            if busy:
                 log(f'{dom.name}: tool {tool} is unused but mounted in a live session; archiving later')
                 continue
             archive(dom, tool, kind)

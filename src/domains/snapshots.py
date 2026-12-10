@@ -7,7 +7,7 @@ import os
 import time
 
 from .platform import engine, storage
-from .util import Fail, log
+from .util import Fail, label_args, log
 
 SNAPSHOT_RETENTION_DAYS = float(os.environ.get('DOMAIN_SNAPSHOT_DAYS', 2))
 # /d/tmp: one folder per domain, writable in all of its sessions, for handing files from one
@@ -102,7 +102,7 @@ def prune_shared_tmp(dom, days=SHARED_TMP_DAYS):
     script = ('for e in /t/* /t/.[!.]* /t/..?*; do [ -e "$e" ] || [ -L "$e" ] || continue; '
               f'[ -n "$(find "$e" -mmin -{minutes} -print -quit 2>/dev/null)" ] && continue; '
               'echo "$e"; rm -rf -- "$e"; done')
-    result = engine()('run', '--rm', '--pull=never', '--network=none', '--read-only',
+    result = engine()('run', '--rm', '--pull=never', '--network=none', '--read-only', *label_args(dom.name),
                       '--cap-drop=all', '--cap-add=DAC_OVERRIDE,FOWNER',
                       '--security-opt', 'label=disable', '--security-opt', 'no-new-privileges',
                       '-v', f'{root}:/t', image, 'sh', '-c', script, check=False)

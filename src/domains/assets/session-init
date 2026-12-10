@@ -1,5 +1,149 @@
 #!/bin/bash
 # Entry point of every domain session container (PID 1 is --init's catatonit).
+#
+# The lock. Sessions run nested containers, which need CAP_SYS_ADMIN. With that capability in
+# the container itself, a session could `mount -o remount,rw` the read-only mounts Podman made
+# (other projects, /d/decl, the declarations' history) or unmount them, because Podman creates
+# them in the container's own user namespace. So the container gets no CAP_SYS_ADMIN, and a
+# session that runs containers (DOMAIN_NESTED=1) runs one level down: in a child user namespace
+# (the same IDs) with its own mount, PID and network namespaces, where it has every capability.
+# The kernel locks every mount inherited into it: read-only stays read-only, and nothing mounted
+# over can be uncovered. Its capabilities apply only to what it owns: the namespaces it creates.
+# This outer level holds nothing the session lacks (no CAP_SYS_ADMIN; NET_ADMIN only over the
+# container's network, which the session shares when it has none of its own), so whatever runs
+# here, from the image or the environment, can't unlock anything. pasta, started from here,
+# connects the session's network namespace to the container's. catatonit (Podman's --init) is
+# the session's PID 1: it forwards signals and reaps orphans.
+#
+# The inner level carries a marker; the launcher keeps DOMAIN_* names out of declared
+# environments. A forged marker only skips nesting: the session then runs here, without
+# nested containers.
+inner=0
+if [ "${DOMAIN_LOCK_STAGE:-}" = inner ]; then
+    inner=1
+    PATH=${DOMAIN_LOCK_PATH:-$PATH}
+fi
+unset DOMAIN_LOCK_STAGE DOMAIN_LOCK_PATH
+
+numbers() { [[ "$1" =~ ^[0-9\ ]*$ ]]; }
+note() { echo "domain-session-init: $*" >&2; }
+
+refuse_v6_loopback() {
+    # pasta forwards these ports to this machine's loopback on 127.0.0.1 and ::1 alike, but the machine's
+    # services listen on IPv4 only: a connection to ::1 was accepted and then reset, and clients
+    # that try ::1 first for `localhost` (curl, browsers) failed instead of falling back. Refused
+    # right away, they move on to 127.0.0.1. The hosts file makes `localhost` IPv4 for everything else.
+    [ -n "${DOMAIN_FORWARDED_PORTS:-}" ] && numbers "$DOMAIN_FORWARDED_PORTS" && command -v nft >/dev/null || return 0
+    nft -f - 2>/dev/null <<NFT || note "localhost:<port> may fail for these ports, use 127.0.0.1: $DOMAIN_FORWARDED_PORTS"
+table ip6 domain_forwarded {
+    chain output {
+        type filter hook output priority filter; policy accept;
+        ip6 daddr ::1 tcp dport { ${DOMAIN_FORWARDED_PORTS// /, } } reject with tcp reset
+    }
+}
+NFT
+}
+
+lock() {
+    # Helpers from the image's system directories, not from the session's PATH.
+    local session_path=$PATH
+    export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    local own_net=() go forward=() publish=() p init=() relay=() ports_ok=1 ns err
+    command -v pasta >/dev/null && [ -c /dev/net/tun ] && own_net=(--net)
+    # The namespaces the session gets, tried first with the very same options (util-linux 2.39 or
+    # newer, a /proc it may mount). Without a network namespace of its own, the session shares
+    # the container's.
+    ns=(--user --map-users=all --map-groups=all --mount --pid --fork --kill-child --mount-proc)
+    if ! [ -x "$(command -v unshare)" ]; then
+        note "no unshare here (util-linux 2.39 or newer is needed): nested containers are off"
+        export PATH=$session_path
+        return
+    fi
+    if ! err=$(unshare "${ns[@]}" "${own_net[@]}" true 2>&1); then
+        if [ ${#own_net[@]} -gt 0 ] && unshare "${ns[@]}" true 2>/dev/null; then
+            note "no network namespace of its own (${err:-unshare failed})"
+            own_net=()
+        else
+            note "unshare can't create the session's namespaces (util-linux 2.39 or newer is needed): nested containers are off: ${err:-unshare failed}"
+            export PATH=$session_path
+            return
+        fi
+    fi
+    ns+=("${own_net[@]}")
+    numbers "${DOMAIN_FORWARDED_PORTS:-}" || ports_ok=0
+    for p in ${DOMAIN_SESSION_PORTS:-}; do
+        [[ "$p" =~ ^[0-9]+:([0-9]+)$ ]] || { ports_ok=0; break; }
+        publish+=(-t "${BASH_REMATCH[1]}")
+    done
+    [ $ports_ok = 1 ] || { note "bad DOMAIN_FORWARDED_PORTS or DOMAIN_SESSION_PORTS"; exit 125; }
+    if [ ${#own_net[@]} -gt 0 ]; then
+        for p in ${DOMAIN_FORWARDED_PORTS:-}; do forward+=(-T "$p"); done
+        # The session reaches the container's loopback only on the forwarded ports (-T); the
+        # published ones (-t) arrive on its loopback (--host-lo-to-ns-lo), where dev servers
+        # often listen.
+        [ ${#forward[@]} -gt 0 ] || forward=(-T none)
+        if [ ${#publish[@]} -gt 0 ]; then publish=(--host-lo-to-ns-lo "${publish[@]}"); else publish=(-t none); fi
+    else
+        # The session shares the container's network: nested containers use host networking
+        # (container networks need NET_ADMIN over a network namespace the session owns).
+        note "the session shares the container's network: nested containers can't create networks (use --network=host)"
+        refuse_v6_loopback
+    fi
+    go=$(mktemp -u /run/domain-lock.XXXXXX) && mkfifo -m 600 "$go" || { note "cannot create $go"; exit 125; }
+    if [ -x /run/podman-init ]; then
+        init=(/run/podman-init --) relay=(/run/podman-init -g --)
+    else
+        note "no /run/podman-init (podman run --init): Ctrl-C and podman stop may not reach the session"
+    fi
+    # The session waits on $go until its network is connected ("go") or that failed ("fail").
+    # A helper in the background does that, because the session itself must run in the
+    # foreground: commands that a script starts with & ignore Ctrl-C (SIGINT), and so would
+    # everything in the session.
+    if [ ${#own_net[@]} -gt 0 ]; then connect "$go" pasta "${forward[@]}" "${publish[@]}" &
+    else connect "$go" & fi
+    exec "${relay[@]}" env DOMAIN_LOCK_STAGE=inner DOMAIN_LOCK_PATH="$session_path" DOMAIN_OWN_NET="${own_net:+1}" \
+        unshare "${ns[@]}" -- "${init[@]}" /bin/bash -c 'read -r s < "$0"; rm -f "$0"; [ "$s" = go ] || exit 125; exec "$@"' \
+        "$go" "$0" "$@"
+}
+
+connect() {   # GO [pasta OPTION...]: runs in the background while $$ (now unshare) starts the session
+    local go=$1 mine child= c g
+    shift
+    give_up() {
+        note "$*"
+        # The session waits for this word; if it never got as far as reading it, stop it
+        # (the session then ends with 137, not 125).
+        timeout 5 bash -c 'echo fail > "$0"' "$go" 2>/dev/null || kill -KILL $$ 2>/dev/null
+        exit 0
+    }
+    mine=$(readlink /proc/self/ns/pid)
+    # The session's PID 1: the child of unshare ($$, or the relay's child), not an ID-mapping
+    # helper unshare may fork first.
+    for _ in $(seq 500); do
+        for c in $(cat /proc/$$/task/*/children 2>/dev/null); do
+            for g in "$c" $(cat /proc/$c/task/*/children 2>/dev/null); do
+                [ -e "/proc/$g/ns/pid" ] && [ "$(readlink "/proc/$g/ns/pid")" != "$mine" ] && child=$g
+            done
+        done
+        [ -n "$child" ] && break
+        # unshare ended before its child appeared: it failed (its own message is above).
+        kill -0 $$ 2>/dev/null || { note "the session's namespaces could not be created"; exit 0; }
+        sleep 0.02
+    done
+    [ -n "$child" ] || give_up "could not start the session's namespaces (unshare from util-linux 2.39 or newer is needed)"
+    if [ "${1:-}" = pasta ]; then
+        shift
+        pasta --quiet --config-net --no-map-gw -u none -U none "$@" "$child" \
+            || give_up "pasta could not connect the session's network"
+    fi
+    echo go > "$go"
+}
+
+if [ $inner = 0 ] && [ "${DOMAIN_NESTED:-}" = 1 ]; then
+    lock "$@"
+fi
+unset DOMAIN_NESTED
+
 # Tools that read the home directory from /etc/passwd instead of $HOME (Java/Gradle,
 # ssh) must also use the session's home, or their caches vanish with the container.
 sed -i "s#^root:\([^:]*\):0:0:\([^:]*\):[^:]*:#root:\1:0:0:\2:$HOME:#" /etc/passwd
@@ -8,20 +152,10 @@ if [ "${DOMAIN_INNER_CLEAN:-0}" = 1 ] && command -v podman >/dev/null; then
     podman rm -af -t 0 >/dev/null 2>&1
     podman network prune -f >/dev/null 2>&1
 fi
-if [ -n "${DOMAIN_FORWARDED_PORTS:-}" ] && command -v nft >/dev/null; then
-    # pasta forwards these ports to this machine's loopback on 127.0.0.1 and ::1 alike, but the machine's
-    # services listen on IPv4 only: a connection to ::1 was accepted and then reset, and clients
-    # that try ::1 first for `localhost` (curl, browsers) failed instead of falling back. Refused
-    # right away, they move on to 127.0.0.1. The hosts file makes `localhost` IPv4 for everything else.
-    nft -f - 2>/dev/null <<NFT || echo "domain-session-init: localhost:<port> may fail for these ports, use 127.0.0.1: $DOMAIN_FORWARDED_PORTS" >&2
-table ip6 domain_forwarded {
-    chain output {
-        type filter hook output priority filter; policy accept;
-        ip6 daddr ::1 tcp dport { ${DOMAIN_FORWARDED_PORTS// /, } } reject with tcp reset
-    }
-}
-NFT
+if [ $inner = 0 ] || [ "${DOMAIN_OWN_NET:-}" = 1 ]; then
+    refuse_v6_loopback
 fi
+unset DOMAIN_OWN_NET
 case "$DOMAIN_SESSION" in
     project) label="$DOMAIN/$DOMAIN_PROJECT${DOMAIN_WRITABLE_PROJECTS:+ +${DOMAIN_WRITABLE_PROJECTS// /,+}}" color=32 ;;
     admin)   label="$DOMAIN ADMIN" color=31 ;;

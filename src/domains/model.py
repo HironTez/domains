@@ -5,29 +5,59 @@ session must not change on its own (the port range, allocations on other hosts) 
 this machine the first time it is used: data/state/lock.json, changed with `domain relock`.
 """
 import json
-import tomllib
+import os
 from collections import namedtuple
 
 from . import config
-from .util import DOMAIN, Fail, PORT_SPEC, file_lock, name_ok, sha, tree_bytes, write_json
+from .util import (DECL_COVER, DOMAIN, Fail, declared_env, decl_bytes, escape_name, PORT_SPEC, file_lock, name_ok,
+                   read_toml, tree_sha, write_json)
 
 SCHEMA = 1
 PORT_BOUNDS = (1024, 65535)
 
 # One running session container (Domain.live_sessions). `writes`: other projects it mounts
 # read-write (`--rw`, as DOMAIN/PROJECT); `ports`: (host, container) pairs it publishes (`--port`).
-Session = namedtuple('Session', 'name kind target writes ports')
+Session = namedtuple('Session', 'name kind target writes ports covered', defaults=(False,))
 
 
 def all_domains():
     root = config.get().root
     return sorted(p.name for p in root.iterdir()
-                  if DOMAIN.fullmatch(p.name) and (p / 'decl' / 'domain.toml').is_file()) \
+                  if DOMAIN.fullmatch(p.name) and os.path.lexists(p / 'decl' / 'domain.toml')) \
         if root.is_dir() else []
 
 
+def state_of(name, what):
+    """Domain NAME's data/state/WHAT.json, as Domain.state reads it, without loading its
+    declarations (which its sessions write, and which may not load): {} if there is none."""
+    path = config.get().root / name / 'data' / 'state' / f'{what}.json'
+    try:
+        value = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise Fail(f'{escape_name(path)}: {exc}') from None
+    if not isinstance(value, dict):
+        raise Fail(f'{escape_name(path)}: not a JSON object')
+    return value
+
+
 def _toml(path):
-    return tomllib.loads(path.read_text()) if path.is_file() else {}
+    """A declaration file parsed, {} if there is none. Anything at PATH (a link, a FIFO) is read,
+    and so a problem, not taken for no file."""
+    return read_toml(path) if os.path.lexists(path) else {}
+
+
+def _types(meta):
+    """META's fields Domain relies on, of the right type (parent a string; caches and tools lists
+    of strings), else Fail: a session wrote them."""
+    if not isinstance(meta.get('parent', ''), str):
+        raise Fail('parent must be a string')
+    for key in ('caches', 'tools'):
+        value = meta.get(key, [])
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            raise Fail(f'{key} must be a list of names')
+    return meta
 
 
 class Domain:
@@ -36,12 +66,9 @@ class Domain:
         self.root = config.get().root / name
         self.decl = self.root / 'decl'
         self.data = self.root / 'data'
-        if not (self.decl / 'domain.toml').is_file():
+        if not os.path.lexists(self.decl / 'domain.toml'):
             raise Fail(f'unknown domain {name!r} (no {self.decl}/domain.toml)')
-        try:
-            self.config = tomllib.loads((self.decl / 'domain.toml').read_text())
-        except tomllib.TOMLDecodeError as exc:
-            raise Fail(f'{self.decl}/domain.toml: {exc}')
+        self.config = read_toml(self.decl / 'domain.toml')
         self.problems = []
         schema = self.config.get('schema')
         if schema != SCHEMA:
@@ -75,14 +102,14 @@ class Domain:
             try:
                 name_ok(kind, name)
                 found[name] = parse(path)
-            except (Fail, tomllib.TOMLDecodeError) as exc:
-                self.problems.append(f'{kind} {name}: {exc}')
+            except Fail as exc:
+                self.problems.append(f'{kind} {escape_name(name)}: {exc}')
         return found
 
     @staticmethod
     def _scope(path):
-        meta = _toml(path / 'scope.toml')
-        if not (path / 'Containerfile').is_file():
+        meta = _types(_toml(path / 'scope.toml'))
+        if not os.path.lexists(path / 'Containerfile'):
             raise Fail('missing Containerfile')
         if not isinstance(meta.get('nested_containers', True), bool):
             raise Fail('nested_containers must be true or false')
@@ -90,14 +117,14 @@ class Domain:
 
     @staticmethod
     def _project(path):
-        meta = _toml(path / 'project.toml')
+        meta = _types(_toml(path / 'project.toml'))
         if not isinstance(meta.get('scope'), str):
             raise Fail('project.toml needs scope = "..."')
         return meta
 
     def _tool(self, path):
         meta = _toml(path)
-        built = (self.decl / 'tools' / path.stem / 'Containerfile').is_file()
+        built = os.path.lexists(self.decl / 'tools' / path.stem / 'Containerfile')
         kinds = [k for k, on in (('image', 'image' in meta), ('build', built),
                                  ('volume', meta.get('volume') is True)) if on]
         if len(kinds) != 1:
@@ -169,7 +196,7 @@ class Domain:
         return f'localhost/domain-svc-{self.name}.{service}'
 
     def tool_hash(self, tool):
-        return sha((self.decl / 'tools' / f'{tool}.toml').read_bytes(), tree_bytes(self.decl / 'tools' / tool))
+        return tree_sha(decl_bytes(self.decl / 'tools' / f'{tool}.toml'), self.decl / 'tools' / tool)
 
     def scope_hash(self, scope):
         # Memoized per Domain instance: apply() pins every hash before building, so a declaration
@@ -178,13 +205,13 @@ class Domain:
         if scope not in memo:
             parent = self.scopes[scope].get('parent')
             base = self.scope_hash(parent) if parent else self.config.get('image', '')
-            memo[scope] = sha(base, tree_bytes(self.decl / 'scopes' / scope, skip=('tools.sh',)))
+            memo[scope] = tree_sha(base, self.decl / 'scopes' / scope, skip=('tools.sh',))
         return memo[scope]
 
     def env(self, scope):
         merged = {}
         for name in reversed(self.chain(scope)):
-            merged.update({k: str(v) for k, v in self.scopes[name].get('env', {}).items()})
+            merged.update(declared_env(self.scopes[name].get('env'), f'scope {name}'))
         return merged
 
     # ---- data and state -------------------------------------------------
@@ -200,7 +227,7 @@ class Domain:
 
     def state(self, name):
         path = self.path('state', f'{name}.json')
-        return json.loads(path.read_text()) if path.is_file() else {}
+        return json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}
 
     def save_state(self, name, value):
         write_json(self.path('state', f'{name}.json'), value)
@@ -219,7 +246,7 @@ class Domain:
     def append_log(self, name, line):
         from .util import stamp
         self.path('state').mkdir(parents=True, exist_ok=True)
-        with open(self.path('state', f'{name}.log'), 'a') as stream:
+        with open(self.path('state', f'{name}.log'), 'a', encoding='utf-8') as stream:
             stream.write(f'{stamp()} {line}\n')
 
     # ---- the lock: port range and host allocations ------------------------
@@ -239,13 +266,28 @@ class Domain:
         return bool(self.lock().get('ports'))
 
     # ---- sessions -------------------------------------------------------
-    def live_sessions(self):
-        return [_session(self.name, name, labels) for name, labels in _containers(self.name)]
+    def live_sessions(self, check=False):
+        """CHECK: fail if the engine does (else no sessions are listed then)."""
+        return [_session(self.name, name, labels) for name, labels in _containers(self.name, check)]
 
 
-def _containers(domain):
+    def uncovered_containers(self, check=False):
+        """The domain's running containers of any kind (sessions, services, helpers) started by an
+        older version of this tool, which did not cover decl/.git: unlabelled; or labelled (a label
+        its image could set) but with CAP_SYS_ADMIN (a mount over decl/.git can be undone with it)
+        or with /d/decl read-write and nothing over /d/decl/.git."""
+        from .platform import engine
+        listed = engine().containers(f'domain.domain={self.name}', check=check)
+        older = {name for name, labels in listed if labels.get(DECL_COVER) != '1'}
+        labelled = [name for name, _ in listed if name not in older]
+        traits = engine().container_traits(labelled, check=check) if labelled else {}
+        older |= {name for name in labelled if traits.get(name, set()) & {'CAP_SYS_ADMIN', 'DECL_UNCOVERED', '?'}}
+        return sorted(older)
+
+
+def _containers(domain, check=False):
     from .platform import engine
-    return engine().containers('domain.session=1', f'domain.domain={domain}')
+    return engine().containers('domain.session=1', f'domain.domain={domain}', check=check)
 
 
 def _session(domain, name, labels):
@@ -253,4 +295,5 @@ def _session(domain, name, labels):
     ports = labels.get('domain.ports', '')
     return Session(name, labels.get('domain.kind', '?'), labels.get('domain.target', '?'),
                    tuple(f'{domain}/{p}' for p in writes.split(',') if p),
-                   tuple(tuple(int(n) for n in p.split(':')) for p in ports.split(',') if PORT_SPEC.fullmatch(p)))
+                   tuple(tuple(int(n) for n in p.split(':')) for p in ports.split(',') if PORT_SPEC.fullmatch(p)),
+                   labels.get(DECL_COVER) == '1')

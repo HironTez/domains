@@ -94,7 +94,7 @@ def trust_claude_home(dom, home):
     a trusted parent doesn't count inside a git repository, so each home gets its own record."""
     path = dom.path('identity', 'claude', '.claude.json')
     try:
-        conf = json.loads(path.read_text()) if path.is_file() else {}
+        conf = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}
     except (OSError, ValueError) as exc:
         log(f'warning: {path} unreadable, home not marked trusted for Claude Code: {exc}')
         return
@@ -104,6 +104,6 @@ def trust_claude_home(dom, home):
         return
     conf.setdefault('projects', {}).setdefault(home, {})['hasTrustDialogAccepted'] = True
     tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
-    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as stream:
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w', encoding='utf-8') as stream:
         json.dump(conf, stream, indent=2)
     os.replace(tmp, path)

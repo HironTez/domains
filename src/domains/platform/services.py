@@ -97,7 +97,7 @@ class Systemd:
         changed = False
         for filename, text in files.items():
             path = self.dir / filename
-            if not path.is_file() or path.read_text() != text:
+            if not path.is_file() or path.read_text(encoding='utf-8') != text:
                 write_atomic(path, text)
                 changed = True
         return changed

@@ -63,7 +63,7 @@ android_user = 10
 
 ### Scopes
 
-`scope.toml` (all optional): `parent = "base"` (none: a root scope, built from `image`), `tools = [...]`, `caches = [...]`, `env = {...}`, `nested_containers = true`.
+`scope.toml` (all optional): `parent = "base"` (none: a root scope, built from `image`), `tools = [...]`, `caches = [...]`, `env = {...}`, `nested_containers = true`. With nested containers, the scope's image needs `unshare` (util-linux 2.39 or newer; without it, nested containers are off) and, for container networks, `pasta` (passt); `DOMAIN` and `DOMAIN_*` can't be set in `env` (here or in tools, caches and projects).
 
 `Containerfile` starts with `FROM parent` (replaced by the parent's image). Its build context is the scope's directory.
 

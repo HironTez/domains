@@ -1,4 +1,7 @@
+import os
 import unittest
+from pathlib import Path
+from unittest import mock
 
 from domains import locks, services
 from domains.model import Domain, all_domains
@@ -88,6 +91,47 @@ class Parsing(MachineTest):
         self.domain('d1', simple())
         dom = Domain('d1')
         self.assertEqual(dom.decl_git, self.root / 'd1' / 'data' / 'state' / 'decl.git')
+
+
+
+class UnreadableDeclarations(MachineTest):
+    """Sessions write decl/: a file that is not UTF-8 or can't be read is a problem of its own
+    domain, never an error that stops another's."""
+
+    def setUp(self):
+        super().setUp()
+        self.decl = self.domain('dev', simple())
+        self.domain('work', simple())
+
+    def test_a_read_error_is_a_fail_naming_the_file(self):
+        from domains.util import read_decl
+        with mock.patch.object(Path, 'read_text', side_effect=OSError(5, 'Input/output error')), \
+                self.assertRaisesRegex(Fail, r'domain\.toml: Input/output error'):
+            read_decl(Path('/x/domain.toml'))
+
+    def test_a_project_file_not_utf8_is_a_problem_of_its_domain(self):
+        (self.decl / 'projects' / 'app' / 'project.toml').write_bytes(b'scope = "b\xfcse"\n')
+        dom = Domain('dev')
+        self.assertNotIn('app', dom.projects)
+        self.assertTrue(any('not UTF-8' in p for p in dom.problems), dom.problems)
+
+    def test_a_domain_file_not_utf8_is_a_fail(self):
+        (self.decl / 'domain.toml').write_bytes(b'schema = 1\n# \xfc\n')
+        with self.assertRaisesRegex(Fail, 'domain.toml: not UTF-8'):
+            Domain('dev')
+
+    def test_an_unreadable_project_file_is_a_problem_of_its_domain(self):
+        if os.geteuid() == 0:
+            self.skipTest('root reads any file')
+        path = self.decl / 'projects' / 'app' / 'project.toml'
+        path.chmod(0)
+        self.addCleanup(path.chmod, 0o600)
+        self.assertTrue(any('project app' in p for p in Domain('dev').problems))
+
+    def test_another_domains_bad_files_do_not_stop_a_session_start(self):
+        from domains import services
+        (self.decl / 'domain.toml').write_bytes(b'schema = 1\nshared = true\n# \xfc\n')
+        self.assertEqual(services.consumer_services(Domain('work')), [])
 
 
 if __name__ == '__main__':

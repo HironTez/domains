@@ -89,7 +89,7 @@ class Config:
     def __init__(self, path=None):
         self.path = Path(path or os.environ.get('DOMAINS_CONFIG') or config_home() / 'config.toml')
         try:
-            data = tomllib.loads(self.path.read_text()) if self.path.is_file() else {}
+            data = tomllib.loads(self.path.read_text(encoding='utf-8')) if self.path.is_file() else {}
         except tomllib.TOMLDecodeError as exc:
             raise Fail(f'{self.path}: {exc}')
         self.data = data
@@ -117,7 +117,7 @@ class Config:
             if name == LOCAL:
                 raise Fail(f'{path}: "{LOCAL}" is this machine; pick another host name')
             try:
-                found[name] = tomllib.loads(path.read_text())
+                found[name] = tomllib.loads(path.read_text(encoding='utf-8'))
             except tomllib.TOMLDecodeError as exc:
                 raise Fail(f'{path}: {exc}')
         return found

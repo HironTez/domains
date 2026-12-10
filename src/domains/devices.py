@@ -187,14 +187,18 @@ class Broker:
             try:
                 dom = Domain(domain)
                 wanted |= {(domain, name) for name in allocations(dom)}
-            except Fail as exc:
+            except Exception as exc:    # noqa: BLE001 - its sessions write its declarations: never stop the others
                 log(f'device broker: {domain}: {exc}')
         for key in set(self.servers) - wanted:
             self.servers.pop(key).shutdown()
             log(f'device broker: stopped {key[0]}/{key[1]}')
         for key in wanted - set(self.servers):
             domain, name = key
-            directory = device_dir(Domain(domain), name)
+            try:
+                directory = device_dir(Domain(domain), name)
+            except Exception as exc:    # noqa: BLE001 - its sessions write its declarations: never stop the others
+                log(f'device broker: {domain}: {exc}')
+                continue
             directory.mkdir(parents=True, exist_ok=True)
             sock = directory / 'broker.sock'
             sock.unlink(missing_ok=True)

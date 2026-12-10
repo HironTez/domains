@@ -12,7 +12,7 @@ from . import (__version__, context, devices, forge, install, reconcile, service
                snapshots, status, tools)
 from .model import Domain
 from .platform import engine, storage
-from .util import Fail, log, name_ok, run, split_target
+from .util import Fail, log, name_ok, read_decl, run, split_target
 
 CLIS = ('domain', 'project', 'scope', 'tool')
 
@@ -21,7 +21,7 @@ CLIS = ('domain', 'project', 'scope', 'tool')
 # helpers
 
 def require_idle(dom, targets):
-    busy = [s for s in dom.live_sessions()
+    busy = [s for s in dom.live_sessions(check=True)
             if s.target in targets or set(s.writes) & set(targets) or s.kind in ('domain', 'admin')]
     if busy:
         raise Fail('sessions are active: ' + ', '.join(
@@ -105,8 +105,8 @@ def cmd_account(args):
     wanted = sorted(set(declared) | {account}) if args.action == 'add' else [a for a in declared if a != account]
     if wanted != declared:
         path = dom.decl / 'domain.toml'
-        text = re.sub(r'(?m)^accounts\s*=.*\n?', '', path.read_text())
-        path.write_text(text.rstrip('\n') + '\naccounts = [' + ', '.join(f'"{a}"' for a in wanted) + ']\n')
+        text = re.sub(r'(?m)^accounts\s*=.*\n?', '', read_decl(path))
+        path.write_text(text.rstrip('\n') + '\naccounts = [' + ', '.join(f'"{a}"' for a in wanted) + ']\n', encoding='utf-8')
         reconcile.commit_decl(dom, f'account {args.action} {account}')
     log(f'{dom.name}: account {account} {"added" if args.action == "add" else "removed"}')
     return 0
@@ -119,7 +119,7 @@ def cmd_cache_prune(args):
     for path in sorted(dom.path('caches').iterdir()):
         if path.name in dom.caches and dom.cache_users(path.name):
             continue
-        if [s for s in dom.live_sessions() if s.kind in ('domain', 'admin')]:
+        if [s for s in dom.live_sessions(check=True) if s.kind in ('domain', 'admin')]:
             raise Fail('a domain or admin session has every cache mounted; end it first')
         storage().remove_tree(path)
         log(f'removed unused cache {path.name}')
@@ -298,11 +298,11 @@ def cmd_project_rebind(args):
     if args.scope not in dom.scopes:
         raise Fail(f'unknown scope {args.scope}')
     path = dom.decl / 'projects' / project / 'project.toml'
-    text, count = re.subn(r'(?m)^scope\s*=\s*"[^"]*"', f'scope = "{args.scope}"', path.read_text())
+    text, count = re.subn(r'(?m)^scope\s*=\s*"[^"]*"', f'scope = "{args.scope}"', read_decl(path))
     if count != 1:
         raise Fail(f'could not find a single scope = "..." line in {path}')
     before = tools.connections(dom, [project])
-    path.write_text(text)
+    path.write_text(text, encoding='utf-8')
     reconcile.commit_decl(dom, f'project rebind {project} {args.scope}')
     tools.release(domain, before)
     log(f'{project} is now bound to {args.scope}')
