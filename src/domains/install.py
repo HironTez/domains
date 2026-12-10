@@ -328,6 +328,16 @@ def dump_toml(data, header=''):
     return '\n'.join(lines) + '\n'
 
 
+def _old_service_hashes(state_dir):
+    """Services the older version recorded as NAME: HASH (now NAME: {hash, image})."""
+    import json
+    try:
+        recorded = json.loads((state_dir / 'services.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return []
+    return [k for k, v in recorded.items() if isinstance(v, str)] if isinstance(recorded, dict) else []
+
+
 def migrate(name, phone_host='phone', dry_run=False):
     """Rewrite an older domain to schema 1. Prints what changes; with dry_run nothing is written.
 
@@ -337,7 +347,8 @@ def migrate(name, phone_host='phone', dry_run=False):
       {NAME = PATH}; Containerfiles move along
     - services here: host_ports -> reach; `phone = true` (phone services reach it) becomes reach on
       every phone service; phone_link -> printed (it belongs in hosts/PHONE.toml [[links]])
-    - data/state/phone-lock.json -> lock.json
+    - data/state/phone-lock.json -> lock.json; services.json {NAME: HASH} -> {NAME: {hash: HASH}};
+      phone-backups.json -> backups.json; phone-apps.json -> device-PHONE-apps.json
     Images, units and containers keep their old names until the next apply, which builds or pulls
     the new ones and starts the services under new unit names; `domain migrate` stops the old units.
     """
@@ -407,6 +418,15 @@ def migrate(name, phone_host='phone', dry_run=False):
     old_lock = data / 'state' / 'phone-lock.json'
     if old_lock.is_file():
         changes.append('state/phone-lock.json -> state/lock.json (ports, the host allocation, the device)')
+    state_dir = data / 'state'
+    old_services = _old_service_hashes(state_dir)
+    if old_services:
+        changes.append(f'state/services.json: {", ".join(sorted(old_services))} in the new form')
+    renamed = {old: state_dir / new for old, new in (('phone-backups.json', 'backups.json'),
+                                                       ('phone-apps.json', f'device-{phone_host}-apps.json'))
+               if (state_dir / old).is_file() and not (state_dir / new).exists()}
+    for old, new in renamed.items():
+        changes.append(f'state/{old} -> state/{new.name}')
     for line in changes:
         print(f'  {line}')
     for line in notes:
@@ -435,6 +455,11 @@ def migrate(name, phone_host='phone', dry_run=False):
             lock['devices'] = {phone_host: {'android_user': old['android_user']}}
         Domain(name).save_state('lock', {k: v for k, v in lock.items() if v is not None})
         old_lock.rename(old_lock.with_suffix('.json.migrated'))
+    if old_services:
+        Domain(name).update_state('services', lambda st: st.update(
+            {k: {'hash': v} for k, v in st.items() if isinstance(v, str)}))
+    for old, new in renamed.items():
+        (state_dir / old).rename(new)
     old_units = manager().units(f'domain-svc-{name}-')
     for unit in old_units:
         manager().uninstall(unit)

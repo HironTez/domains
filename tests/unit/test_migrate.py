@@ -51,6 +51,10 @@ class Migrate(MachineTest):
         self.addCleanup(quiet.close)
         (self.root / 'old' / 'data' / 'state' / 'phone-lock.json').write_text(
             json.dumps({'ports': [20000, 20099], 'uid': 2901, 'android_user': 10}))
+        state = self.root / 'old' / 'data' / 'state'
+        (state / 'services.json').write_text(json.dumps({'api': 'abc123', 'new': {'hash': 'h', 'image': 'i'}}))
+        (state / 'phone-backups.json').write_text(json.dumps({'db': {'time': 1.0, 'file': 'db-1.sql.zst', 'bytes': 9}}))
+        (state / 'phone-apps.json').write_text(json.dumps({'packages': ['org.example.app']}))
 
     def snapshot(self):
         return {p.relative_to(self.root): p.read_bytes() for p in self.root.rglob('*') if p.is_file()}
@@ -89,6 +93,11 @@ class Migrate(MachineTest):
         self.assertEqual(dom.state('lock'), {'ports': [20000, 20099],
                                              'hosts': {'phone': {'uid': 2901, 'memory': '4g', 'size_gb': 32}},
                                              'devices': {'phone': {'android_user': 10}}})
+        # the older version's records, in the names and forms this version reads
+        self.assertEqual(dom.state('services'), {'api': {'hash': 'abc123'}, 'new': {'hash': 'h', 'image': 'i'}})
+        self.assertEqual(dom.state('backups'), {'db': {'time': 1.0, 'file': 'db-1.sql.zst', 'bytes': 9}})
+        self.assertEqual(dom.state('device-phone-apps'), {'packages': ['org.example.app']})
+        self.assertFalse((self.root / 'old' / 'data' / 'state' / 'phone-apps.json').exists())
 
     def test_second_run_is_a_no_op(self):
         engine = mock.Mock(return_value=mock.Mock(stdout=''))
