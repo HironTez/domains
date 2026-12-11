@@ -313,6 +313,12 @@ USAGE = """\
   screenshot > FILE.png             only while this domain's user is on screen
   input tap X Y | swipe X1 Y1 X2 Y2 [MS] | keyevent KEY... | text STRING
   ui                                UI hierarchy (uiautomator) as XML
+  permissions PACKAGE               what the app requests and what it has in this user
+  grant|revoke PACKAGE PERMISSION...   runtime permissions (POST_NOTIFICATIONS, CAMERA, ...),
+                                    special access (SCHEDULE_EXACT_ALARM, USE_FULL_SCREEN_INTENT,
+                                    SYSTEM_ALERT_WINDOW, ...), notification-listener, dnd-access,
+                                    battery-unrestricted
+  setting [list] | get NAME | set NAME VALUE   vibration, volumes, ringer, do not disturb, ...
 """
 
 
@@ -527,9 +533,245 @@ class Session:
         name = f'/data/local/tmp/domain-ui-{secrets.token_hex(4)}.xml'
         return self.run('sh', '-c', f'uiautomator dump {name} >/dev/null && cat {name}; rm -f {name}')
 
+    # ---- permissions and special access of the domain's apps
+
+    def package_dump(self, package):
+        """Requested permissions, and per permission its grant in this Android user."""
+        out = self.adb.shell('dumpsys', 'package', package).stdout
+        requested, granted, section, user = [], {}, None, None
+        for line in out.splitlines():
+            text = line.strip()
+            m = re.match(r'User (\d+):', text)
+            if m:
+                user = int(m[1])
+            elif text in ('requested permissions:', 'install permissions:', 'runtime permissions:'):
+                section = text.split()[0]
+            elif section and PERMISSION.fullmatch(text.split(':')[0].split(',')[0]):
+                name = text.split(':')[0].split(',')[0]
+                if section == 'requested':
+                    requested.append(name)
+                elif section == 'install' or user == self.user:
+                    granted[name] = (section, 'granted=true' in text)
+            elif text.endswith(':') or not text:
+                section = None
+        return requested, granted
+
+    def listeners(self, package):
+        out = self.adb.shell('cmd', 'package', 'query-services', '--user', str(self.user), '--brief',
+                             '-a', 'android.service.notification.NotificationListenerService').stdout
+        return [w for w in out.split() if w.startswith(f'{package}/')]
+
+    def access_state(self, package, name):
+        if name == 'notification-listener':
+            enabled = self.adb.shell('settings', 'get', '--user', str(self.user), 'secure',
+                                     'enabled_notification_listeners').stdout
+            return any(c.startswith(f'{package}/') for c in enabled.strip().split(':'))
+        if name == 'dnd-access':
+            uid = self.app_uid(package)
+            out = self.adb.shell('dumpsys', 'notification').stdout
+            providers = out.split('Condition providers:', 1)[-1]
+            m = re.search(rf'Approved uids for user {self.user}: \[([^\]]*)\]', providers)
+            return bool(m) and str(uid) in re.findall(r'\d+', m[1])
+        if name == 'battery-unrestricted':
+            out = self.adb.shell('dumpsys', 'deviceidle', 'whitelist').stdout
+            return any(line.split(',')[1:2] == [package] for line in out.splitlines())
+        # The uid's mode wins over the package's unless it is "default".
+        out = self.adb.shell('appops', 'get', '--user', str(self.user), package, APPOPS[name]).stdout
+        uid = re.search(rf'Uid mode: {APPOPS[name]}: (\w+)', out)
+        pkg = re.search(rf'^{APPOPS[name]}: (\w+)', out, re.M)
+        if uid and uid[1] != 'default':
+            return uid[1]
+        return pkg[1] if pkg else 'default'
+
+    def permissions(self, args):
+        if len(args) != 1:
+            raise Fail('usage: permissions PACKAGE')
+        package = self.registered(args[0])
+        requested, granted = self.package_dump(package)
+        lines = []
+        for name in requested:
+            short = name.removeprefix('android.permission.')
+            kind, ok = granted.get(name, (None, False))
+            if short in APPOPS:
+                lines.append(f'{short}: special access, app-op {self.access_state(package, short)}')
+            elif short in ACCESS_ALIASES:
+                access = ACCESS_ALIASES[short]
+                lines.append(f'{short}: {access} {"on" if self.access_state(package, access) else "off"}')
+            elif kind == 'runtime':
+                lines.append(f'{short}: runtime, {"granted" if ok else "not granted"}')
+            elif kind == 'install':
+                lines.append(f'{short}: install-time, {"granted" if ok else "not granted"}')
+            else:
+                lines.append(f'{short}: not grantable here')
+        if self.listeners(package):
+            lines.append(f'notification-listener: '
+                         f'{"on" if self.access_state(package, "notification-listener") else "off"}')
+        self.channel.out(f'{package} in Android user {self.user}:\n' +
+                         ''.join(f'  {line}\n' for line in lines))
+        return 0
+
+    def grant(self, args):
+        return self.change_permissions(args, True)
+
+    def revoke(self, args):
+        return self.change_permissions(args, False)
+
+    def change_permissions(self, args, on):
+        verb = 'grant' if on else 'revoke'
+        if len(args) < 2:
+            raise Fail(f'usage: {verb} PACKAGE PERMISSION...')
+        package = self.registered(args[0])
+        requested, granted = self.package_dump(package)
+        steps = []
+        for raw in args[1:]:
+            short = raw.removeprefix('android.permission.')
+            access = ACCESS_ALIASES.get(short, short)
+            name = raw if '.' in raw else f'android.permission.{raw}'
+            if access == 'notification-listener':
+                components = self.listeners(package)
+                if not components:
+                    raise Fail(f'{package} has no notification listener service')
+                steps += [('cmd', 'notification', 'allow_listener' if on else 'disallow_listener', c, str(self.user))
+                          for c in components]
+            elif access == 'dnd-access':
+                steps.append(('cmd', 'notification', 'allow_dnd' if on else 'disallow_dnd', package, str(self.user)))
+            elif access == 'battery-unrestricted':
+                steps.append(('dumpsys', 'deviceidle', 'whitelist', f'{"+" if on else "-"}{package}'))
+            elif short in APPOPS:
+                if name not in requested:
+                    raise Fail(f'{package} does not request {name}')
+                for uid in (['--uid'], []):     # both modes: the uid's one wins when set
+                    steps.append(('appops', 'set', '--user', str(self.user), *uid, package, APPOPS[short],
+                                  'allow' if on else 'deny'))
+            elif not PERMISSION.fullmatch(name):
+                raise Fail(f'bad permission {raw!r}')
+            elif name not in requested:
+                raise Fail(f'{package} does not request {name}')
+            elif granted.get(name, (None,))[0] == 'runtime':
+                steps.append(('pm', verb, '--user', str(self.user), package, name))
+            else:
+                raise Fail(f'{name} is not a runtime permission or special access; '
+                           'install-time permissions are granted when the app is installed')
+        self.ensure_user()
+        return max(self.run(*step, timeout=60) for step in steps)
+
+    # ---- phone settings
+
+    def setting(self, args):
+        self.ensure_user()          # per-user settings of a stopped user cannot be read
+        if args == ['list'] or not args:
+            for name, spec in SETTINGS.items():
+                scope = 'this Android user' if spec.get('per_user') else 'whole phone'
+                self.channel.out(f'{name:34} {self.setting_get(name):>8}   {spec["help"]} ({scope})\n')
+            return 0
+        if args[0] == 'get' and len(args) == 2:
+            self.channel.out(self.setting_get(self.setting_name(args[1])) + '\n')
+            return 0
+        if args[0] == 'set' and len(args) == 3:
+            name, value = self.setting_name(args[1]), args[2]
+            spec = SETTINGS[name]
+            allowed = spec['values']
+            if callable(allowed):
+                allowed = allowed(self)
+            if not re.fullmatch(allowed, value):
+                raise Fail(f'{name}: {value!r} is not one of: {spec["help"]}')
+            old = self.setting_get(name)
+            rc = self.run(*spec['set'](self, value), timeout=60)
+            self.channel.err(f'{name}: {old} -> {self.setting_get(name)}\n')
+            return rc
+        raise Fail('usage: setting [list] | get NAME | set NAME VALUE')
+
+    def setting_name(self, name):
+        if name not in SETTINGS:
+            raise Fail(f'unknown setting {name!r} (device setting list)')
+        return name
+
+    def setting_get(self, name):
+        return SETTINGS[name]['get'](self)
+
+    def settings_value(self, namespace, key, per_user):
+        user = ['--user', str(self.user)] if per_user else []
+        value = self.adb.shell('settings', 'get', *user, namespace, key).stdout.strip()
+        return value if value not in ('', 'null') else 'default'
+
+
+PERMISSION = re.compile(r'[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*\.[A-Z][A-Z0-9_]*|[A-Z][A-Z0-9_]*')
+
+# Special access stored as app-ops: permission (as the app requests it) -> app-op.
+APPOPS = {
+    'SCHEDULE_EXACT_ALARM': 'SCHEDULE_EXACT_ALARM',
+    'USE_FULL_SCREEN_INTENT': 'USE_FULL_SCREEN_INTENT',
+    'SYSTEM_ALERT_WINDOW': 'SYSTEM_ALERT_WINDOW',
+    'WRITE_SETTINGS': 'WRITE_SETTINGS',
+    'MANAGE_EXTERNAL_STORAGE': 'MANAGE_EXTERNAL_STORAGE',
+    'REQUEST_INSTALL_PACKAGES': 'REQUEST_INSTALL_PACKAGES',
+    'PACKAGE_USAGE_STATS': 'GET_USAGE_STATS',
+    'TURN_SCREEN_ON': 'TURN_SCREEN_ON',
+}
+# Special access with its own switch; the permission an app requests for it is an alias.
+ACCESS_ALIASES = {
+    'BIND_NOTIFICATION_LISTENER_SERVICE': 'notification-listener',
+    'ACCESS_NOTIFICATION_POLICY': 'dnd-access',
+    'REQUEST_IGNORE_BATTERY_OPTIMIZATIONS': 'battery-unrestricted',
+}
+
+
+def _system(key, values, help, per_user=True, namespace='system'):
+    return {'per_user': per_user, 'values': values, 'help': help,
+            'get': lambda s: s.settings_value(namespace, key, per_user),
+            'set': lambda s, v: ('settings', 'put', *(['--user', str(s.user)] if per_user else []),
+                                 namespace, key, v)}
+
+
+STREAMS = {'ring': 2, 'music': 3, 'alarm': 4, 'notification': 5}
+RINGER = {'0': 'silent', '1': 'vibrate', '2': 'normal'}
+ZEN = {'0': 'off', '1': 'priority', '2': 'none', '3': 'alarms'}
+
+
+def _volume(stream):
+    def get(s):
+        out = s.adb.shell('cmd', 'audio', 'get-stream-volume', str(STREAMS[stream])).stdout
+        return out.split('->')[-1].strip() or '?'
+
+    def bound(s, which):
+        out = s.adb.shell('cmd', 'audio', f'get-{which}-volume', str(STREAMS[stream])).stdout
+        found = re.findall(r'\d+', out.split('->')[-1]) if '->' in out else []
+        if not found:
+            raise Fail(f'could not read the {which}imum {stream} volume')
+        return int(found[0])
+
+    def values(s):
+        return '|'.join(str(i) for i in range(bound(s, 'min'), bound(s, 'max') + 1))
+    return {'values': values, 'help': f'{stream} volume, from its minimum to its maximum', 'get': get,
+            'set': lambda s, v: ('cmd', 'audio', 'set-volume', str(STREAMS[stream]), v)}
+
+
+# What sessions may change on the phone, with the values they may set. Settings of the whole
+# phone also change it for other domains and the phone's owner.
+SETTINGS = {
+    'vibration': _system('vibrate_on', '[01]', '1 on, 0 off: all vibration and haptics'),
+    'vibrate-when-ringing': _system('vibrate_when_ringing', '[01]', '1 on, 0 off'),
+    'haptic-feedback': _system('haptic_feedback_enabled', '[01]', '1 on, 0 off: touch feedback'),
+    **{f'{kind}-vibration-intensity': _system(f'{kind}_vibration_intensity', '[0-3]',
+                                              '0 off, 1 low, 2 medium, 3 high')
+       for kind in ('ring', 'notification', 'alarm', 'media')},
+    'haptic-feedback-intensity': _system('haptic_feedback_intensity', '[0-3]', '0 off, 1 low, 2 medium, 3 high'),
+    'screen-off-timeout': _system('screen_off_timeout', r'[1-9]\d{3,7}', 'milliseconds (1000-99999999)'),
+    'stay-awake': _system('stay_on_while_plugged_in', '[0-7]',
+                          'stay on while charging: 0 never, sum of 1 AC, 2 USB, 4 wireless',
+                          per_user=False, namespace='global'),
+    'ringer-mode': {'values': 'normal|vibrate|silent', 'help': 'normal, vibrate or silent',
+                    'get': lambda s: RINGER.get(s.settings_value('global', 'mode_ringer', False), 'default'),
+                    'set': lambda s, v: ('cmd', 'audio', 'set-ringer-mode', v.upper())},
+    'do-not-disturb': {'values': 'off|priority|alarms|none', 'help': 'off, priority, alarms or none',
+                       'get': lambda s: ZEN.get(s.settings_value('global', 'zen_mode', False), 'default'),
+                       'set': lambda s, v: ('cmd', 'notification', 'set_dnd', v)},
+    **{f'{stream}-volume': _volume(stream) for stream in STREAMS},
+}
+
 
 COMMANDS = ('info', 'install', 'uninstall', 'start', 'stop', 'clear', 'logcat', 'instrument',
-            'screenshot', 'input', 'ui')
+            'screenshot', 'input', 'ui', 'permissions', 'grant', 'revoke', 'setting')
 
 
 class AndroidDevice(DeviceKind):

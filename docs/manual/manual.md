@@ -157,9 +157,12 @@ device install app-debug.apk --grant
 device start com.example.notes
 device logcat com.example.notes -n 200
 device screenshot > screen.png
+device permissions com.example.notes                     # what it requests and has
+device grant com.example.notes POST_NOTIFICATIONS SCHEDULE_EXACT_ALARM notification-listener
+device setting set alarm-volume 5                        # `device setting list` names them
 ```
 
-There is no direct access (no `adb`).
+There is no direct access (no `adb`). Grant permissions and change settings with these commands, not by tapping through the phone's Settings app.
 
 ## Snapshots
 

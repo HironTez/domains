@@ -71,7 +71,14 @@ instrument PACKAGE/RUNNER [-e KEY VALUE]...
 screenshot > FILE.png             only while this domain's user is on screen
 input tap X Y | swipe X1 Y1 X2 Y2 [MS] | keyevent KEY... | text STRING
 ui                                UI hierarchy (uiautomator) as XML
+permissions PACKAGE               what the app requests and what it has in this user
+grant|revoke PACKAGE PERMISSION...
+setting [list] | get NAME | set NAME VALUE
 ```
+
+`grant` and `revoke` take what the app requests: runtime permissions (`POST_NOTIFICATIONS`, `CAMERA`, ...; `pm grant` in the domain's user), special access kept as app-ops (`SCHEDULE_EXACT_ALARM`, `USE_FULL_SCREEN_INTENT`, `SYSTEM_ALERT_WINDOW`, `WRITE_SETTINGS`, `MANAGE_EXTERNAL_STORAGE`, `REQUEST_INSTALL_PACKAGES`, `PACKAGE_USAGE_STATS`, `TURN_SCREEN_ON`), and three switches of their own: `notification-listener`, `dnd-access` (alias `ACCESS_NOTIFICATION_POLICY`) and `battery-unrestricted` (alias `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`). Install-time permissions are granted at install; `install --grant` grants all runtime ones.
+
+`setting` changes only a fixed list with checked values: vibration and haptics, the vibration intensities, screen-off timeout (per Android user), and stay-awake, ringer mode, do not disturb and the ring, music, alarm and notification volumes (the whole phone). `set` prints the old and the new value. Settings of the whole phone also change for the other domains and the phone's owner; the battery exemption is per package for all users.
 
 A broker on the main machine runs these with `adb`, only for the domain's Android user and only for apps the domain installed through it (or that you registered: `domain device adopt acme/phone com.example.app`). `adb` itself, which is root on a rooted phone, never reaches a session.
 

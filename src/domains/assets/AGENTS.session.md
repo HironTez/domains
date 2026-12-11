@@ -76,7 +76,7 @@ domain service secret SVC NAME [--generate | --unset]         set (typed or pipe
 
 ## Devices
 
-If `$DOMAIN_DEVICES` is not empty, the `device` command reaches those devices, as far as this domain may use them (`device help`). There is no direct access to them (for example no `adb`).
+If `$DOMAIN_DEVICES` is not empty, the `device` command reaches those devices, as far as this domain may use them (`device help`). There is no direct access to them (for example no `adb`). On a phone, give apps permissions and special access with `device grant` and change vibration, volumes, do not disturb and the like with `device setting`; don't tap through the phone's Settings app for that.
 
 ## Other projects
 
