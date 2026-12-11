@@ -81,3 +81,24 @@ A port to another system (macOS with a Linux VM, for example) means new implemen
 - Uncommitted work and caches aren't restorable from declarations; projects without a remote need their own backup.
 - Secrets are write-only from sessions, but code that a service runs can read the service's own secrets. A session that can change that code can therefore reach them (see [security.md](security.md)).
 - Windows and macOS main machines.
+
+## Future work
+
+### Shared home per domain (idea, not built)
+
+Each project's root is its session's `$HOME` (the repositories are in subfolders), so every tool's configuration is per project: configure `gh`, `npm` or the shell once and the next project doesn't have it. Coding agents already share theirs through `/d/identity`; this would do the same for any tool, without knowing about it.
+
+- **Storage:** `data/shared-home/` of the domain, laid out like a home (`.config/foo/`, `.npmrc`, `.bashrc`), mounted read-write at `/d/shared-home` in every session of the domain. It is in `data/`, not `decl/`, so tokens in configuration files are never committed or pushed.
+- **What is shared is declared:** for example `shared_home = [".config/gh", ".config/pnpm", ".npmrc", ".bashrc"]` in `domain.toml`. Nothing appears in a home by accident, and the list shows what is shared.
+- **How entries reach `$HOME`:** at session start each listed path appears at the same place in the session's home.
+  - Folders are bind-mounted: every tool sees a normal folder and any way of writing works (the mount checks cover them).
+  - Single files become symbolic links into `/d/shared-home`. A bind-mounted file breaks "write a temporary file, then rename it" saves (`npm config set` and `git config` would fail with "device busy"), and it pins the file's inode: a rename on the main machine stays invisible to running sessions. Some tools replace a link with a real file when they save; the next start then reports that the project's copy split off.
+- **Precedence:** a real file or folder the project already has at a listed path wins and is never overwritten; the start says so, so it can be merged or deleted.
+- **Where:** project, domain and admin sessions; services could opt in later.
+- **Across domains (later, optional):** a read-only layer under the per-domain one, edited on the main machine and mounted like the user manual. Sessions can't write it, so the wall between domains stays.
+
+Trade-offs: it has the trust level of `/d/identity` (any project of the domain can change what the others run; a shared `.bashrc` runs in every session; the domain stays the boundary). Two sessions writing the same file at once can lose one change, as with any shared home. Rejected: pointing `XDG_CONFIG_HOME` at a shared folder (only XDG tools follow it) and one `$HOME` for all projects (it mixes caches, history and per-project state).
+
+### Session manual text from configuration
+
+The machine's own additions to the session manual are today an uncommitted edit of `assets/AGENTS.session.md` in the checkout. A configuration file (for example `~/.config/domains/AGENTS.extra.md`, appended at session start) would keep them out of the checkout. The manual is bind-mounted as a file, so running sessions keep the version they started with whenever the file is replaced rather than written in place (`git pull`, most editors); mounting a directory, or reading the file through a link, would let them follow changes.
