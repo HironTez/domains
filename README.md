@@ -1,20 +1,25 @@
 # domains
 
-Walled workspaces for projects and the coding agents working on them, on one Linux machine plus any other machines you want to run services on.
+Walled workspaces and project sessions.
 
-A **domain** (`personal`, `acme`, `client-b`) holds projects, their tools, forge accounts, agent logins and services, and sees nothing of the other domains. You work in **sessions**: rootless Podman containers that start from your shell and die completely when you leave, background jobs and nested containers included. Everything is **declared** in a git repository per domain and applied by a reconciler, so a machine can be rebuilt from declarations plus git remotes.
+Every project is in its own container. You work in isolated `sessions` that cleanup any leftover processes on exit.
+
+- A **domain** (`personal`, `work`) is an isolated workspace that holds `projects`, `scopes` and `services`.
+- A **scope** (`web`, `Android`) is a container for tools that can be used by multiple projects. Scopes can be nested.
+- A **project** container holds the source, project-specific packages, tools and any produced data. It also gets access to required `scopes` and a read-only access to other `projects` within the same domain.
+
+Everything is declared so the state can be rebuilt from declarations.
 
 ```bash
-domain init acme                       # a domain with a base scope and a free port range
-$EDITOR ~/domains/acme/decl/projects/shop/project.toml
-project enter acme/shop                # a shell in the project; tools from its scope
-project enter acme/shop -- claude      # or an agent, walled into this one domain
-domain status acme
+domain init work                       # a domain with a base scope and a free port range
+$EDITOR ~/domains/work/decl/projects/shop/project.toml
+project enter work/shop                # a shell in the project; tools from its scope
+project enter work/shop -- claude      # or an agent, walled into this one domain
+domain status work
 ```
 
-- **Scopes:** a tree of container images plus shared tool directories per domain (`base` → `web` → ...). A project gets its scope's chain; tools installed by hand show up as drift.
 - **Heavy tools and caches:** SDKs as tool units (images or volumes), archived when unused. Caches are shared between the projects that declare them.
-- **Services:** long-running containers declared next to the projects. They run on this machine or on another **host** (a server over ssh, a rooted Android phone), and their ports are on `localhost` in the domain's sessions wherever they run. Write-only secrets, backups, LAN exposure as an explicit admin step.
+- **Services:** long-running containers. They run on this machine or on another **host**.
 - **Devices:** narrow, checked access from sessions to hardware, e.g. installing and testing apps in a domain's own Android user without `adb`.
 - **Snapshots:** on Btrfs, every writable session snapshots what it can change first.
 - **Agents:** Claude Code, Codex and Pi keep one login per domain; the session manual is mounted as their global instructions.
