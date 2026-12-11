@@ -12,6 +12,7 @@ containers. Paths are the same in every container of a domain:
     /d/tmp           handoffs between the domain's sessions
     /d/manual        the user manual (read-only)
 """
+import errno
 import os
 import re
 import secrets
@@ -209,7 +210,7 @@ def guard_dotgit(dom):
         was = known.read_text(encoding='utf-8').strip()
     except FileNotFoundError:
         was = None
-    if was is not None and was == dotgit_id(point):
+    if was is not None and same_dotgit(was, dotgit_id(point)):
         return True
     if writers:
         names = [x.name for x in writers]
@@ -242,25 +243,66 @@ def decl_git_index_stale(dom):
     return dom.path('state', 'decl.git.index-stale')
 
 
-def dotgit_id(point):
-    """A directory's identity (decl/.git's, the history's): its file system's id (unlike st_dev,
-    the same after a reboot on btrfs) and its inode number. None if it is not a directory."""
+# decl/.git's own token (random, made at its first start); git never reads it
+DOTGIT_TOKEN = '.domains-id'
+
+
+def dotgit_id(point, make=False):
+    """decl/.git's identity: its file system's id (unlike st_dev, the same after a reboot on
+    btrfs), its inode number and its token. The token tells a directory made in its place apart
+    where the file system gives the same inode number again (ext4, xfs); with MAKE, one is made if
+    missing. None if it is not a directory."""
     try:
-        fd = os.open(point, os.O_PATH | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0))
-    except (FileNotFoundError, NotADirectoryError):
-        return None
+        fd = os.open(point, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0))
+    except (FileNotFoundError, NotADirectoryError, OSError) as exc:
+        if isinstance(exc, (FileNotFoundError, NotADirectoryError)) or exc.errno == errno.ELOOP:
+            return None
+        raise
     try:
         st = os.fstat(fd)
-        return f'{os.fstatvfs(fd).f_fsid}:{st.st_ino}' if stat.S_ISDIR(st.st_mode) else None
+        return f'{os.fstatvfs(fd).f_fsid}:{st.st_ino}:{_dotgit_token(fd, make)}'
     finally:
         os.close(fd)
+
+
+def _dotgit_token(dir_fd, make):
+    try:
+        fd = os.open(DOTGIT_TOKEN, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0), dir_fd=dir_fd)
+    except FileNotFoundError:
+        if not make:
+            return ''
+        token = secrets.token_hex(16)
+        fd = os.open(DOTGIT_TOKEN, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW |
+                     getattr(os, 'O_CLOEXEC', 0), 0o644, dir_fd=dir_fd)
+        with open(fd, 'w', encoding='ascii') as f:
+            f.write(f'{token}\n')
+        return token
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return ''
+        raise
+    with open(fd, 'rb') as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            return ''
+        token = f.read(64).decode('ascii', 'replace').strip()
+    return token if re.fullmatch(r'[0-9a-f]{32}', token) else ''
+
+
+def same_dotgit(was, now):
+    """Whether the recorded identity WAS is decl/.git's identity NOW. A record of an older version
+    (no token) matches on file system and inode once; the next start records the token."""
+    if now is None:
+        return False
+    if was.count(':') == 1:
+        return now.rpartition(':')[0] == was
+    return bool(now.rpartition(':')[2]) and was == now
 
 
 def remember_dotgit(dom):
     """Record decl/.git's identity for the next start (an error propagates: unrecorded, the next
     start would not trust it)."""
     known = decl_git_record(dom)
-    now = dotgit_id(dom.decl / '.git')
+    now = dotgit_id(dom.decl / '.git', make=True)
     if now is None:
         raise Fail(f'{dom.decl / ".git"} is not a directory')
     if known.is_file() and known.read_text(encoding='utf-8').strip() == now:

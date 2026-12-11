@@ -119,7 +119,7 @@ class History(MachineTest):
         conf = (self.dom.decl_git / 'config').read_text()
         for planted in ('fsmonitor', 'hooksPath', 'alias', 'include', 'pager', 'origin'):
             self.assertNotIn(planted, conf)
-        self.assertEqual(sorted(p.name for p in self.dotgit.iterdir()), ['HEAD', 'commondir'])
+        self.assertEqual(sorted(p.name for p in self.dotgit.iterdir()), ['.domains-id', 'HEAD', 'commondir'])
         self.assertEqual(self.common_dir(), self.dom.decl_git.resolve())
         (self.decl / 'scopes' / 'base' / 'Containerfile').write_text('FROM parent\nRUN true\n')
         with mock.patch.object(reconcile, 'backup_push'), mock.patch.object(reconcile, 'log'):
@@ -157,6 +157,25 @@ class History(MachineTest):
         self.assertNotIn('renamed to', self.start())
         self.assertEqual(os.stat(self.dotgit).st_ino, ino)
         self.assertEqual(len(self.asides()), 1)
+
+    def test_replaced_with_the_same_inode_number_is_set_aside(self):
+        # ext4 and xfs give a new directory the number of the one just removed: what tells
+        # them apart is the token, which a directory made in its place lacks
+        self.commit_first()
+        (self.dotgit / context.DOTGIT_TOKEN).unlink()
+        self.assertIn('renamed to', self.start())
+        self.assertEqual(len(self.asides()), 2)
+        self.assertEqual(self.history('log', '--format=%s').stdout.split(), ['first'])
+
+    def test_record_of_an_older_version_is_trusted_once_then_has_the_token(self):
+        self.commit_first()
+        record = context.decl_git_record(self.dom)
+        fsid_ino = record.read_text().strip().rpartition(':')[0]
+        record.write_text(f'{fsid_ino}\n')
+        self.assertNotIn('renamed to', self.start())
+        self.assertEqual(len(self.asides()), 1)
+        self.assertEqual(record.read_text().strip(), context.dotgit_id(self.dotgit))
+        self.assertRegex(record.read_text().strip(), r':[0-9a-f]{32}$')
 
     def test_decl_git_replaced_since_is_set_aside_and_the_history_kept(self):
         self.commit_first()
@@ -325,7 +344,7 @@ class History(MachineTest):
         (self.dotgit / 'hooks').mkdir()
         with mock.patch.object(context, 'log'):
             self.assertEqual(context._history_mount(self.dom, 'admin'), [(self.dom.decl_git, '/d/decl/.git', False)])
-        self.assertEqual(sorted(p.name for p in self.dotgit.iterdir()), ['HEAD', 'commondir', 'hooks', 'index'],
+        self.assertEqual(sorted(p.name for p in self.dotgit.iterdir()), ['.domains-id', 'HEAD', 'commondir', 'hooks', 'index'],
                          'the same directory: the pointer written again, the rest (the user\'s) kept')
         self.assertEqual((self.dotgit / (self.dotgit / 'commondir').read_text().strip()).resolve(),
                          self.dom.decl_git.resolve())
@@ -425,7 +444,7 @@ class History(MachineTest):
                 mock.patch.object(context, 'log'):
             context._history_mount(self.dom, 'admin')
         self.assertEqual(self.common_dir(), self.dom.decl_git.resolve())
-        self.assertEqual(sorted(os.listdir(self.dotgit)), ['HEAD', 'commondir', 'index'], 'nothing kept')
+        self.assertEqual(sorted(os.listdir(self.dotgit)), ['.domains-id', 'HEAD', 'commondir', 'index'], 'nothing kept')
         self.assertEqual((self.dotgit / 'index').read_bytes(), (self.dom.decl_git / 'index').read_bytes())
         self.assertTrue([a for a in self.asides() if (a / 'rebase-merge').is_dir()])
         self.assertTrue(context.guard_dotgit(self.dom))
@@ -439,7 +458,7 @@ class History(MachineTest):
         return ''
 
     @unittest.skipIf(os.geteuid() == 0, 'permissions do not hold for root: run as a user (CI does)')
-    def test_head_made_a_directory_is_replaced(self):
+    def test_head_made_a_directory_is_renamed_unread(self):
         self.start()
         (self.dotgit / 'HEAD').unlink()
         (self.dotgit / 'HEAD').mkdir()
@@ -448,7 +467,7 @@ class History(MachineTest):
         self.plant_bare()
         self.assertEqual(self.mount_fails(), '')
         self.assertTrue((self.dotgit / 'HEAD').is_file())
-        self.assertFalse(list(self.dotgit.glob('.stale-*')))
+        self.assertEqual(len(list(self.dotgit.glob('.stale-HEAD-*'))), 1, 'renamed, never walked')
         self.assertTrue(self.git_by_hand_runs_nothing(self.marker))
 
     def test_head_that_cannot_be_removed_is_renamed_out_of_the_way(self):
